@@ -10,7 +10,8 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use openless_core::{
-    DictationSession, HistorySource, OpenLessBackend, api::history_learning::LearningResult,
+    DictationSession, HistorySource, HistoryWindowContext, HistoryWindowContextKind,
+    OpenLessBackend, api::history_learning::LearningResult,
 };
 use std::{
     cell::RefCell,
@@ -24,8 +25,17 @@ enum Tab {
     #[default]
     Result,
     Original,
+    WindowContext,
     Polish,
     Recognition,
+}
+
+#[derive(Clone)]
+pub(super) struct LoadedWindowContext {
+    pub(super) kind: HistoryWindowContextKind,
+    pub(super) text: Option<openless_core::host_document::WindowContext>,
+    pub(super) image: Option<(Arc<gpui::Image>, usize)>,
+    pub(super) file_path: Option<PathBuf>,
 }
 #[derive(Clone)]
 pub(crate) struct Polished {
@@ -83,6 +93,8 @@ pub struct History {
     doc_key: u64,
     material_paths: RefCell<HashMap<(String, u32), Option<PathBuf>>>,
     escaped_html: RefCell<Option<(String, SharedString)>>,
+    window_context_cache: RefCell<Option<(String, Option<LoadedWindowContext>)>>,
+    window_context_html: RefCell<Option<(String, SharedString)>>,
 }
 
 struct HistoryListView {
@@ -116,6 +128,8 @@ impl History {
         self.dirty = true;
         self.material_paths.borrow_mut().clear();
         *self.escaped_html.borrow_mut() = None;
+        *self.window_context_cache.borrow_mut() = None;
+        *self.window_context_html.borrow_mut() = None;
     }
     pub fn leave(&mut self, core: &openless_core::OpenLessBackend) {
         self.originals = None;
@@ -135,6 +149,8 @@ impl History {
         self.generation = self.generation.wrapping_add(1);
         self.tab = Tab::Result;
         self.content.set_offset(Point::default());
+        *self.window_context_cache.borrow_mut() = None;
+        *self.window_context_html.borrow_mut() = None;
         self.learning_done = None;
         self.learning_error = None;
         if let Some((_, token, _)) = self.learning.take() {

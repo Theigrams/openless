@@ -1116,7 +1116,21 @@
     "confirmClearLocal": "Permanently clear history on this device? OpenLess also attempts to remove the associated recordings. Quick Notes and cumulative activity are kept. If encrypted sync is enabled, deletion of synced text can reach other devices.",
     "confirmDeleteLocal": "Permanently delete this entry? OpenLess also attempts to remove any associated recording from this device. If encrypted sync is enabled, deletion of synced text can reach other devices.",
     "cleared": "History cleared",
-    "deleted": "Entry deleted"
+    "deleted": "Entry deleted",
+    "windowContext": {
+      "tabText": "Window Context · Text",
+      "tabScreenshot": "Window Context · Image",
+      "tabNotAttached": "Window Context · None",
+      "tabImageRejected": "Window Context · Rejected",
+      "badgeText": "Accessibility text",
+      "badgeScreenshot": "Window screenshot",
+      "charCount": "{count} chars",
+      "openImage": "Open in Preview",
+      "notAttachedTitle": "No window context attached",
+      "notAttachedDesc": "Window context was enabled for this dictation, but no text or screenshot was attached (e.g. protected app, Raw mode, or empty capture).",
+      "imageRejectedTitle": "Window screenshot rejected",
+      "imageRejectedDesc": "The polishing model rejected or does not support the attached window screenshot."
+    }
   },
   "vocabLearning": {
     "open": "단어 기억하기",

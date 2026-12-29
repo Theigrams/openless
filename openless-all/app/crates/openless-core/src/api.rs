@@ -8811,6 +8811,24 @@ impl OpenLessBackend {
         self.history.list()
     }
 
+    pub fn history_window_context_kinds(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, crate::history::HistoryWindowContextKind>, BackendError>
+    {
+        self.history.window_context_kinds()
+    }
+
+    pub fn read_history_window_context(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::history::HistoryWindowContext>, BackendError> {
+        self.history.read_window_context(id)
+    }
+
+    pub fn history_window_context_file_path(&self, id: &str) -> Option<std::path::PathBuf> {
+        self.history.window_context_file_path(id)
+    }
+
     pub fn enable_main_dictation_trace(&self) {
         self.main_dictation_trace.enable();
     }
@@ -11296,12 +11314,30 @@ impl OpenLessBackend {
                 }
             }
         }
+        let session_id_str = session.id.clone();
         if let Err(error) = self.upsert_history(
             session,
             preferences.history_retention_days,
             preferences.history_max_entries,
         ) {
             log::warn!("failed to persist completed dictation history: {error}");
+        } else if context.polish.window_context_requested {
+            let local_window_context = if llm_used {
+                crate::history::HistoryWindowContext::from_attachment(
+                    context.request_window_context(),
+                    context.request_window_screenshot(),
+                    context.polish.window_context_text_limit,
+                )
+                .unwrap_or(crate::history::HistoryWindowContext::NotAttached)
+            } else {
+                crate::history::HistoryWindowContext::NotAttached
+            };
+            if let Err(error) = self
+                .history
+                .save_window_context(&session_id_str, &local_window_context)
+            {
+                log::warn!("failed to persist local window context sidecar: {error}");
+            }
         }
         self.trace_main_dictation_history(result.session_id, "completed");
         if let Err(error) = self.activity.bump_app(

@@ -1116,7 +1116,21 @@
     "confirmClearLocal": "永久清空本機歷史記錄？OpenLess 也會嘗試刪除相關錄音。速記與累計活動資料會保留。若已開啟加密同步，已同步的文字記錄也可能從其他裝置刪除。",
     "confirmDeleteLocal": "永久刪除這筆記錄？OpenLess 也會嘗試刪除本機上的相關錄音。若已開啟加密同步，已同步的文字記錄也可能從其他裝置刪除。",
     "cleared": "已清空歷史",
-    "deleted": "已刪除記錄"
+    "deleted": "已刪除記錄",
+    "windowContext": {
+      "tabText": "視窗上下文 · 文字",
+      "tabScreenshot": "視窗上下文 · 截圖",
+      "tabNotAttached": "視窗上下文 · 未附帶",
+      "tabImageRejected": "視窗上下文 · 圖片被拒",
+      "badgeText": "輔助使用擷取文字",
+      "badgeScreenshot": "視窗截圖",
+      "charCount": "{count} 字",
+      "openImage": "在預覽程式中開啟",
+      "notAttachedTitle": "本輪未附帶視窗上下文",
+      "notAttachedDesc": "目前工作階段開啟了視窗上下文，但未附帶文字或截圖（例如處於隱私/終端機應用、原文模式或未擷取到內容）。",
+      "imageRejectedTitle": "視窗截圖被模型拒絕",
+      "imageRejectedDesc": "目前潤飾模型不支援或拒絕了附帶的視窗截圖。"
+    }
   },
   "vocabLearning": {
     "open": "記住詞彙",
