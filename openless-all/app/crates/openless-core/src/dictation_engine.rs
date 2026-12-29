@@ -146,6 +146,7 @@ struct PipelineResources {
     transcription: Option<Arc<dyn TranscriptionSession>>,
     buffered: Option<Arc<BufferedTranscriptionSession>>,
     prepared: Option<Arc<dyn PreparedTranscription>>,
+    live_polish: Option<Arc<crate::live_polish::LivePolishCoordinator>>,
 }
 
 impl PipelineSession {
@@ -178,7 +179,16 @@ impl PipelineSession {
         *self
             .context
             .write()
-            .expect("pipeline context lock poisoned") = context;
+            .expect("pipeline context lock poisoned") = Arc::clone(&context);
+        if let Some(live_polish) = self
+            .resources
+            .lock()
+            .expect("pipeline resource lock poisoned")
+            .live_polish
+            .clone()
+        {
+            live_polish.update_context(context);
+        }
         Ok(())
     }
 }
@@ -285,6 +295,7 @@ impl DictationEngine for PipelineDictationEngine {
     ) -> BoxFuture<'static, Result<(), BackendError>> {
         let recorder = Arc::clone(&self.recorder);
         let transcription_engine = Arc::clone(&self.transcription);
+        let polisher = Arc::clone(&self.polisher);
         let sessions = Arc::clone(&self.sessions);
         let pending_captures = Arc::clone(&self.pending_captures);
         let async_startup_spawner = self.async_startup_spawner.clone();
@@ -342,12 +353,28 @@ impl DictationEngine for PipelineDictationEngine {
                 has_asr_backups
                     && crate::channel_failover::asr_failure_allows_backup(&primary_asr_type, error)
             };
+            let live_polish = if context.pipeline_mode
+                != crate::shared_types::PipelineMode::Multimodal
+                && crate::live_polish::LivePolishCoordinator::eligible(&context)
+            {
+                async_startup_spawner.as_ref().map(|spawner| {
+                    Arc::new(crate::live_polish::LivePolishCoordinator::new(
+                        Arc::clone(&polisher),
+                        Arc::clone(spawner),
+                        Arc::clone(&context),
+                        crate::live_polish::LivePolishTuning::default(),
+                    ))
+                })
+            } else {
+                None
+            };
             let transcript_partials: Arc<dyn TextStreamSink> = if buffer_before_stop {
                 Arc::new(DiscardTextStream)
             } else {
                 Arc::new(TranscriptProgressForwarder {
                     session_id,
                     progress: Arc::clone(&progress),
+                    live_polish: live_polish.clone(),
                 })
             };
             let recording_progress: Arc<dyn RecordingProgressSink> =
@@ -367,6 +394,7 @@ impl DictationEngine for PipelineDictationEngine {
                         Arc::new(TranscriptProgressForwarder {
                             session_id,
                             progress: Arc::clone(&progress),
+                            live_polish: live_polish.clone(),
                         });
                     buffered.enable_speculative_asr(Arc::clone(spawner), preview_sink);
                 }
@@ -383,6 +411,7 @@ impl DictationEngine for PipelineDictationEngine {
                     resources.transcription = Some(transcription);
                     resources.buffered = Some(Arc::clone(&buffered));
                     resources.prepared = Some(buffered.prepared());
+                    resources.live_polish = live_polish;
                     true
                 }
             };
@@ -870,7 +899,7 @@ impl DictationEngine for PipelineDictationEngine {
                 == crate::dictation_context::DictationOutputTarget::QuickNote;
             let capture_generation = session.context().recording.capture_generation;
 
-            let (recording, transcription, buffered) = {
+            let (recording, transcription, buffered, live_polish) = {
                 let mut resources = session
                     .resources
                     .lock()
@@ -879,8 +908,12 @@ impl DictationEngine for PipelineDictationEngine {
                     resources.recording.take(),
                     resources.transcription.clone(),
                     resources.buffered.take(),
+                    resources.live_polish.take(),
                 )
             };
+            if let Some(live_polish) = live_polish {
+                live_polish.cancel();
+            }
             let mut first_error = None;
             if let Some(generation) = capture_generation {
                 retain_first_error(
@@ -957,7 +990,7 @@ impl PipelineDictationEngine {
             }
             let mut context = session.context();
 
-            let (recording, transcription, prepared, buffered) = {
+            let (recording, transcription, prepared, buffered, live_polish) = {
                 let mut resources = session
                     .resources
                     .lock()
@@ -967,8 +1000,18 @@ impl PipelineDictationEngine {
                     resources.transcription.clone(),
                     resources.prepared.clone(),
                     resources.buffered.clone(),
+                    resources.live_polish.clone(),
                 )
             };
+            struct LivePolishCancelOnDrop(Option<Arc<crate::live_polish::LivePolishCoordinator>>);
+            impl Drop for LivePolishCancelOnDrop {
+                fn drop(&mut self) {
+                    if let Some(lp) = self.0.take() {
+                        lp.cancel();
+                    }
+                }
+            }
+            let _live_polish_guard = LivePolishCancelOnDrop(live_polish.clone());
             let recording = recording.ok_or_else(|| {
                 BackendError::new(
                     BackendErrorCode::InvalidState,
@@ -1630,10 +1673,53 @@ impl PipelineDictationEngine {
                     updated.polish.has_materials = true;
                     polish_context = Arc::new(updated);
                 }
+                let live_resolution = if materials.is_empty()
+                    && !long_recording
+                    && strategy_overrides.is_none()
+                    && context.deferred_llm_error.is_none()
+                {
+                    if let Some(lp) = live_polish.as_ref() {
+                        lp.resolve_at_stop(&materials.model_input, &polish_context)
+                            .await
+                    } else {
+                        crate::live_polish::LivePolishResolution::FullPolish
+                    }
+                } else {
+                    if let Some(lp) = live_polish.as_ref() {
+                        lp.cancel();
+                    }
+                    crate::live_polish::LivePolishResolution::FullPolish
+                };
+                if matches!(
+                    live_resolution,
+                    crate::live_polish::LivePolishResolution::Cancelled
+                ) || session.cancelled.load(Ordering::Acquire)
+                {
+                    let _ = cancel_polisher_once(&session, &polisher, session_id).await;
+                    remove_session(&sessions, session_id, &session);
+                    return Err(cancelled_error(
+                        "dictation was cancelled while resolving live polish",
+                    )
+                    .into());
+                }
                 let output = if let Some(error) = context.deferred_llm_error.clone() {
                     Err(error)
+                } else if let crate::live_polish::LivePolishResolution::Complete(cached) =
+                    live_resolution
+                {
+                    Ok(cached)
                 } else {
-                    let run = |route: Arc<DictationContext>, partials: Arc<dyn TextStreamSink>| async {
+                    let (kept_prefix, separator, polish_input) = match live_resolution {
+                        crate::live_polish::LivePolishResolution::PolishTail {
+                            kept_prefix,
+                            separator,
+                            tail_input,
+                        } => (Some(kept_prefix), separator, tail_input),
+                        _ => (None, String::new(), materials.model_input.clone()),
+                    };
+                    let run = |route: Arc<DictationContext>,
+                               input: String,
+                               partials: Arc<dyn TextStreamSink>| async {
                         if long_recording {
                             polish_recording_chunks(
                                 Arc::clone(&polisher),
@@ -1644,12 +1730,20 @@ impl PipelineDictationEngine {
                             )
                             .await
                         } else {
-                            polisher
-                                .polish(session_id, route, materials.model_input.clone(), partials)
-                                .await
+                            polisher.polish(session_id, route, input, partials).await
                         }
                     };
-                    let mut result = run(Arc::clone(&polish_context), polish_partials).await;
+                    let partials_for_call = if kept_prefix.is_some() {
+                        Arc::new(DiscardTextStream) as Arc<dyn TextStreamSink>
+                    } else {
+                        polish_partials
+                    };
+                    let mut result = run(
+                        Arc::clone(&polish_context),
+                        polish_input.clone(),
+                        partials_for_call,
+                    )
+                    .await;
                     if use_backups {
                         for backup in &context.failover.llm {
                             if !matches!(&result, Err(error) if error.code == BackendErrorCode::Provider)
@@ -1661,10 +1755,24 @@ impl PipelineDictationEngine {
                             let mut alternate = (*polish_context).clone();
                             alternate.llm = backup.clone();
                             alternate.discard_invalid_document_context();
-                            result = run(Arc::new(alternate), Arc::new(DiscardTextStream)).await;
+                            result = run(
+                                Arc::new(alternate),
+                                polish_input.clone(),
+                                Arc::new(DiscardTextStream),
+                            )
+                            .await;
                         }
                     }
-                    result
+                    result.map(|mut out| {
+                        if let Some(prefix) = kept_prefix {
+                            out.text = crate::live_polish::join_with_separator(
+                                &prefix,
+                                &separator,
+                                &out.text,
+                            );
+                        }
+                        out
+                    })
                 };
                 let result = match output {
                     Ok(text) => (text, false, true),
@@ -1699,6 +1807,9 @@ impl PipelineDictationEngine {
                 session.polishing.store(false, Ordering::Release);
                 (result.0, result.1, polish_ms, result.2)
             } else {
+                if let Some(lp) = live_polish.as_ref() {
+                    lp.cancel();
+                }
                 (
                     crate::ports::PolishOutput::text(materials.raw_fallback_text()),
                     false,
@@ -2393,6 +2504,7 @@ async fn retry_transcription_segment(
             Arc::new(TranscriptProgressForwarder {
                 session_id,
                 progress: Arc::clone(&progress),
+                live_polish: None,
             })
         } else {
             Arc::new(DiscardTextStream)
@@ -3454,6 +3566,7 @@ impl RecordingProgressSink for RecordingProgressForwarder {
 struct TranscriptProgressForwarder {
     session_id: SessionId,
     progress: Arc<dyn EngineProgressSink>,
+    live_polish: Option<Arc<crate::live_polish::LivePolishCoordinator>>,
 }
 
 impl TextStreamSink for TranscriptProgressForwarder {
@@ -3464,6 +3577,11 @@ impl TextStreamSink for TranscriptProgressForwarder {
             chunk.offset,
             chunk.text.chars().count(),
         );
+        if chunk.offset == 0 {
+            if let Some(lp) = self.live_polish.as_ref() {
+                lp.on_partial_transcript(&chunk.text);
+            }
+        }
         self.progress.publish(
             self.session_id,
             EngineProgress::TranscriptDelta(TranscriptDelta {

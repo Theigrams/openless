@@ -21,6 +21,7 @@ pub mod ask_context;
 pub mod ask_search;
 pub mod asr;
 pub(crate) mod asr_echo;
+pub(crate) mod live_polish;
 pub(crate) mod speculative_asr;
 pub mod audio;
 pub mod audio_dsp;
