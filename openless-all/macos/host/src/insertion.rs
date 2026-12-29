@@ -123,6 +123,62 @@ impl TextInserter {
         )
     }
 
+    pub(crate) fn insert_verified(
+        &self,
+        text: &str,
+        restore: bool,
+        shortcut: PasteShortcut,
+        expected_clipboard: Option<u64>,
+        mut still_current: impl FnMut() -> bool,
+    ) -> InsertStatus {
+        let snapshot = crate::host_document::macos::paste_verify::PasteFieldSnapshot::capture_frontmost();
+        if snapshot
+            .as_ref()
+            .is_some_and(|field| field.is_secure_field())
+        {
+            log::warn!(
+                "[insertion] refusing to paste into protected/password field; copying to clipboard if session is current"
+            );
+            if text.is_empty() {
+                return InsertStatus::CopiedFallback;
+            }
+            let copied = match expected_clipboard {
+                Some(expected) => {
+                    copy_text_to_clipboard_if_current(text, Some(expected), || still_current())
+                        .unwrap_or(false)
+                }
+                None => copy_text_to_clipboard_guarded(text, || still_current()).is_ok(),
+            };
+            return if copied {
+                InsertStatus::CopiedFallback
+            } else if !still_current() {
+                InsertStatus::NotRequested
+            } else {
+                InsertStatus::Failed
+            };
+        }
+        let mut clipboard = match NativeClipboardDelivery::new(shortcut) {
+            Ok(clipboard) => clipboard,
+            Err(error) => {
+                log::warn!("clipboard preparation failed: {error}");
+                return InsertStatus::Failed;
+            }
+        };
+        clipboard_delivery::insert_with_verification(
+            &mut clipboard,
+            text,
+            restore,
+            expected_clipboard,
+            still_current,
+            || match snapshot.as_ref() {
+                Some(field) => field.verify_after_paste(
+                    crate::host_document::macos::paste_verify::DEFAULT_VERIFY_TIMEOUT,
+                ),
+                None => clipboard_delivery::PasteVerification::Unknown,
+            },
+        )
+    }
+
     #[allow(dead_code)]
     pub fn insert(
         &self,

@@ -23,6 +23,7 @@ pub(crate) use edit_observation::{
 };
 mod window_context;
 pub(crate) use window_context::read_window_context;
+pub(crate) mod paste_verify;
 
 const FULL_TEXT_MAX_UTF16: usize = 20_000;
 

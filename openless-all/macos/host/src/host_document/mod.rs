@@ -196,6 +196,18 @@ pub(crate) fn is_terminal_bundle_id(bundle_id: &str) -> bool {
     bundle_id_starts_with_any(bundle_id, TERMINAL_BUNDLE_PREFIXES)
 }
 
+pub(crate) fn is_secure_field_inputs(inputs: &GateInputs) -> bool {
+    if inputs.secure_input {
+        return true;
+    }
+    let is_secure_field = |value: &Option<String>| {
+        value
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(AX_SECURE_TEXT_FIELD))
+    };
+    is_secure_field(&inputs.role) || is_secure_field(&inputs.subrole)
+}
+
 pub fn evaluate_gate(inputs: &GateInputs) -> Option<BlockReason> {
     if inputs.secure_input {
         return Some(BlockReason::SecureInput);
@@ -207,12 +219,7 @@ pub fn evaluate_gate(inputs: &GateInputs) -> Option<BlockReason> {
             return Some(BlockReason::BlockedApp);
         }
     }
-    let is_secure_field = |value: &Option<String>| {
-        value
-            .as_deref()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case(AX_SECURE_TEXT_FIELD))
-    };
-    if is_secure_field(&inputs.role) || is_secure_field(&inputs.subrole) {
+    if is_secure_field_inputs(inputs) {
         return Some(BlockReason::SecureTextField);
     }
     None
@@ -532,5 +539,20 @@ mod tests {
         };
         assert_eq!(win.before(), "abc");
         assert_eq!(win.after(), "");
+    }
+
+    #[test]
+    fn secure_field_inside_blocked_app_is_detected_independently_of_blocked_app_gate() {
+        let onepassword_pw = gate(
+            Some("com.1password.1password"),
+            Some("AXTextField"),
+            Some("AXSecureTextField"),
+        );
+        assert_eq!(evaluate_gate(&onepassword_pw), Some(BlockReason::BlockedApp));
+        assert!(is_secure_field_inputs(&onepassword_pw));
+
+        let terminal_normal = gate(Some("com.apple.Terminal"), Some("AXTextArea"), None);
+        assert_eq!(evaluate_gate(&terminal_normal), Some(BlockReason::BlockedApp));
+        assert!(!is_secure_field_inputs(&terminal_normal));
     }
 }

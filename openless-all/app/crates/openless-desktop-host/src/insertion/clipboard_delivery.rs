@@ -178,3 +178,105 @@ pub fn insert_with_confirmation(
         status
     }
 }
+
+/// Three-state post-paste verification outcome modeled after Voxt's `deliver` / `TextIO.paste`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteVerification {
+    /// Post-paste verification observed the focused field change.
+    Confirmed,
+    /// Target could not be observed reliably (e.g. web area / non-AX app); keep standard behavior.
+    Unknown,
+    /// Readable native text field stayed unchanged after `⌘V`: preserve the text on the
+    /// clipboard (do not restore) and surface `CopiedFallback`.
+    Unchanged,
+}
+
+/// Like [`insert_with_confirmation`], but supports Voxt-style post-paste verification:
+/// - `Confirmed` finishes quickly and restores the previous clipboard (if requested).
+/// - `Unknown` falls back to `wait_for_consumption()` and restores the previous clipboard.
+/// - `Unchanged` keeps the pasted text on the clipboard and returns `CopiedFallback`.
+pub fn insert_with_verification(
+    clipboard: &mut impl ClipboardDelivery,
+    text: &str,
+    restore_after_paste: bool,
+    expected: Option<u64>,
+    mut still_current: impl FnMut() -> bool,
+    verify: impl FnOnce() -> PasteVerification,
+) -> InsertStatus {
+    if text.is_empty() {
+        return InsertStatus::CopiedFallback;
+    }
+    let _delivery = lock();
+    if !still_current() {
+        return InsertStatus::NotRequested;
+    }
+    if expected.is_some() && !revision_matches(expected, clipboard.sequence()) {
+        return InsertStatus::NotRequested;
+    }
+    let previous_text = match clipboard.text() {
+        Ok(previous) => previous,
+        Err(error) => {
+            log::warn!("[insertion] clipboard backup failed: {error}");
+            return InsertStatus::Failed;
+        }
+    };
+    if expected.is_some() && !revision_matches(expected, clipboard.sequence()) {
+        return InsertStatus::NotRequested;
+    }
+    match clipboard.set_text_if_revision(text, expected) {
+        Ok(true) => {}
+        Ok(false) => return InsertStatus::NotRequested,
+        Err(error) => {
+            log::warn!("[insertion] clipboard write failed: {error}");
+            return InsertStatus::Failed;
+        }
+    }
+    let plan = ClipboardRestorePlan {
+        inserted_text: text.to_string(),
+        previous_text,
+        sequence: clipboard.owned_sequence(),
+    };
+    if !still_current() {
+        if owns(clipboard, &plan) {
+            return InsertStatus::CopiedFallback;
+        }
+        return InsertStatus::NotRequested;
+    }
+    if !owns(clipboard, &plan) {
+        return InsertStatus::NotRequested;
+    }
+    let status = match clipboard.paste() {
+        Ok(()) | Err(DispatchError::OutcomeUnknown) => InsertStatus::PasteSent,
+        Err(DispatchError::NotSent) => {
+            return if owns(clipboard, &plan) {
+                InsertStatus::CopiedFallback
+            } else {
+                InsertStatus::NotRequested
+            };
+        }
+    };
+    match verify() {
+        PasteVerification::Confirmed => {
+            if restore_after_paste {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                restore(clipboard, &plan);
+            }
+            InsertStatus::Inserted
+        }
+        PasteVerification::Unknown => {
+            clipboard.wait_for_consumption();
+            if restore_after_paste {
+                restore(clipboard, &plan);
+            }
+            status
+        }
+        PasteVerification::Unchanged => {
+            // Leave the dictated text on the clipboard so the user can manually paste.
+            if owns(clipboard, &plan) {
+                InsertStatus::CopiedFallback
+            } else {
+                status
+            }
+        }
+    }
+}
