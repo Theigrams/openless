@@ -2620,6 +2620,19 @@
         },
         "manualDownload": "手动下载"
       }
+    },
+    "windowContext": {
+      "enabledLabel": "活跃窗口上下文（macOS）",
+      "enabledDesc": "通过辅助功能采集前台窗口可见文本，或按阈值自动回退窗口截图，作为本轮润色的临时参考上下文。",
+      "modeLabel": "窗口采集方式",
+      "modeDesc": "选择仅采集辅助功能文本、文本不足时自动回退截图，或始终发送窗口截图。",
+      "modeText": "仅文本",
+      "modeFallback": "文本 + 截图回退",
+      "modeScreenshot": "仅截图",
+      "textLimitLabel": "窗口文本字数上限",
+      "textLimitDesc": "注入润色提示词的前台窗口文本最大字符数（1–10000）。",
+      "screenshotThresholdLabel": "截图回退字数阈值",
+      "screenshotThresholdDesc": "采集到的非空白字符数低于此阈值时自动回退为窗口截图（1–3500）。"
     }
   },
   "startup": {

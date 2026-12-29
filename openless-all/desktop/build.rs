@@ -27,6 +27,9 @@ fn main() {
                 "ApplicationServices",
                 "Foundation",
                 "CoreAudio",
+                "CoreGraphics",
+                "ImageIO",
+                "ScreenCaptureKit",
             ] {
                 println!("cargo:rustc-link-lib=framework={library}");
             }
@@ -44,6 +47,15 @@ fn main() {
                     .flag("-fobjc-arc")
                     .flag("-mmacosx-version-min=14.0")
                     .compile(unit);
+            }
+            {
+                let source = "../macos/host/src/host_document/macos/window_screenshot.m";
+                println!("cargo:rerun-if-changed={source}");
+                cc::Build::new()
+                    .file(source)
+                    .flag("-fobjc-arc")
+                    .flag("-mmacosx-version-min=14.0")
+                    .compile("openless_window_screenshot");
             }
             if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
                 speech_build::build_experimental_gemma(

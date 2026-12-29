@@ -2620,6 +2620,19 @@
         },
         "manualDownload": "手動下載"
       }
+    },
+    "windowContext": {
+      "enabledLabel": "前景視窗上下文（macOS）",
+      "enabledDesc": "透過輔助使用擷取前景視窗可見文字，或依門檻自動改用視窗截圖作為本輪潤飾的臨時參考上下文。",
+      "modeLabel": "視窗擷取方式",
+      "modeDesc": "選擇僅擷取輔助使用文字、文字不足時改用截圖，或始終傳送視窗截圖。",
+      "modeText": "僅文字",
+      "modeFallback": "文字 + 截圖備援",
+      "modeScreenshot": "僅截圖",
+      "textLimitLabel": "視窗文字字數上限",
+      "textLimitDesc": "注入潤飾提示詞的前景視窗文字最大字元數（1–10000）。",
+      "screenshotThresholdLabel": "截圖備援字數門檻",
+      "screenshotThresholdDesc": "擷取到的非空白字元數低於此門檻時自動改用視窗截圖（1–3500）。"
     }
   },
   "startup": {

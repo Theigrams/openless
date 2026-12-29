@@ -1012,7 +1012,7 @@ impl NativeTextInsertionSession {
                         && (follow_cursor
                             || crate::selection::dictation_destination_is_current(&target))
                 };
-                let status = inserter.insert_guarded(&text, restore, shortcut, None, current);
+                let status = inserter.insert_verified(&text, restore, shortcut, None, current);
                 if status == crate::types::InsertStatus::NotRequested
                     && !current()
                     && !crate::selection::selection_insertion_target_is_cancelled(&target)
@@ -1538,6 +1538,17 @@ impl NativeHostContextAdapter {
 }
 
 impl openless_core::HostContextAdapter for NativeHostContextAdapter {
+    fn capture_window_with_mode(
+        &self,
+        mode: openless_core::host_document::WindowCaptureMode,
+        screenshot_threshold: u32,
+    ) -> BoxFuture<'static, Option<openless_core::host_document::WindowCapture>> {
+        let target = self.target.clone();
+        Box::pin(async move {
+            crate::host_document::read_window_context(target?, mode, screenshot_threshold).await
+        })
+    }
+
     fn capture_document_context(
         &self,
     ) -> BoxFuture<'static, Option<openless_core::host_document::CursorContext>> {

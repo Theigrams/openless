@@ -1,6 +1,6 @@
 pub(crate) mod macos;
 
-pub(crate) use macos::focused_input_position;
+pub(crate) use macos::{focused_input_position, read_window_context};
 
 pub(crate) use macos::{KeyboardDelivery, KeyboardDeliveryOutcome, LiveComposition};
 
@@ -127,17 +127,17 @@ impl BlockReason {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct HostDocumentReadResult {
+pub struct HostDocumentReadResult<W = DocumentWindow> {
     pub status: HostDocumentStatus,
     pub reason: Option<String>,
-    pub window: Option<DocumentWindow>,
+    pub window: Option<W>,
     pub app_name: Option<String>,
     pub bundle_id: Option<String>,
     pub elapsed_ms: u64,
 }
 
-impl HostDocumentReadResult {
-    fn new(status: HostDocumentStatus, reason: Option<String>) -> Self {
+impl<W> HostDocumentReadResult<W> {
+    pub(crate) fn new(status: HostDocumentStatus, reason: Option<String>) -> Self {
         Self {
             status,
             reason,
