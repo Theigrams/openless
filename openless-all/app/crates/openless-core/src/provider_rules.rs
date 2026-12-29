@@ -1204,6 +1204,23 @@ pub fn whisper_uses_hotwords(provider_id: &str) -> bool {
     provider_id == "stepfun"
 }
 
+/// StepFun's batch endpoint rejects a hotword list over 100 characters.
+pub(crate) fn stepfun_batch_hotwords(phrases: &[String]) -> Vec<String> {
+    let mut remaining = 100;
+    phrases
+        .iter()
+        .filter_map(|phrase| {
+            let phrase = phrase.trim();
+            let chars = phrase.chars().count();
+            if chars == 0 || chars > remaining {
+                return None;
+            }
+            remaining -= chars;
+            Some(phrase.to_owned())
+        })
+        .collect()
+}
+
 /// OpenAI's current transcription model (`gpt-transcribe`) takes the dictionary as
 /// first-class `keywords[]` instead of a free-form prompt.
 pub fn openai_transcribe_uses_keywords(provider_id: &str, model: &str) -> bool {

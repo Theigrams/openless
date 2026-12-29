@@ -969,7 +969,9 @@ async fn build_cloud_transcription_session(
                 provider = provider.with_endpoint_path("/speech_to_text");
             }
             if crate::provider_rules::whisper_uses_hotwords(provider_type) {
-                provider = provider.with_hotwords(context.polish.hotwords.clone());
+                provider = provider.with_hotwords(crate::provider_rules::stepfun_batch_hotwords(
+                    &context.polish.hotwords,
+                ));
             }
             if uses_keywords {
                 provider = provider
