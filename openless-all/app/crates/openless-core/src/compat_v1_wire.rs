@@ -269,6 +269,14 @@ struct UserPreferencesWire {
     macos_composition_input: bool,
     #[serde(default = "default_true")]
     cursor_context_enabled: bool,
+    #[serde(default)]
+    window_context_enabled: bool,
+    #[serde(default, alias = "windowContextCaptureMode")]
+    window_context_mode: crate::host_document::WindowCaptureMode,
+    #[serde(default = "crate::shared_types::default_window_context_text_limit")]
+    window_context_text_limit: u32,
+    #[serde(default = "crate::shared_types::default_window_context_screenshot_threshold")]
+    window_context_screenshot_threshold: u32,
     #[serde(default = "default_true")]
     vocabulary_learning_enabled: bool,
     #[serde(default = "default_true")]
@@ -694,6 +702,10 @@ impl UserPreferencesWire {
             windows_composition_input: wire.windows_composition_input,
             macos_composition_input: wire.macos_composition_input,
             cursor_context_enabled: wire.cursor_context_enabled,
+            window_context_enabled: wire.window_context_enabled,
+            window_context_mode: wire.window_context_mode,
+            window_context_text_limit: wire.window_context_text_limit,
+            window_context_screenshot_threshold: wire.window_context_screenshot_threshold,
             vocabulary_learning_enabled: wire.vocabulary_learning_enabled,
             expression_learning_enabled: wire.expression_learning_enabled,
             vocabulary_learning_settings: wire.vocabulary_learning_settings.normalized(),
@@ -792,12 +804,13 @@ fn preference_field_is_valid(key: &str, value: &serde_json::Value) -> bool {
     serde_json::from_value::<UserPreferencesWire>(probe).is_ok()
 }
 
-const PREFERENCE_ALIASES: [(&str, &str); 2] = [
+const PREFERENCE_ALIASES: [(&str, &str); 3] = [
     ("windowsSendInputNewlineMode", "windowsSendinputNewlineMode"),
     (
         "windowsSendInputInsertionOnly",
         "windowsSendinputInsertionOnly",
     ),
+    ("windowContextMode", "windowContextCaptureMode"),
 ];
 
 pub(crate) fn is_preference_alias(key: &str) -> bool {
@@ -967,5 +980,36 @@ mod tests {
         assert!(transitional.host_extensions.is_empty());
         let canonical = serde_json::to_value(transitional).unwrap();
         assert!(canonical.get("visible").is_none() && canonical.get("hostExtensions").is_none());
+    }
+
+    #[test]
+    fn window_context_preferences_roundtrip_and_accept_legacy_capture_mode_alias() {
+        let legacy = json!({
+            "windowContextEnabled": true,
+            "windowContextCaptureMode": "textWithScreenshotFallback",
+            "windowContextTextLimit": 3500,
+            "windowContextScreenshotThreshold": 300
+        });
+        let decoded: UserPreferences = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.window_context_enabled);
+        assert_eq!(
+            decoded.window_context_mode,
+            crate::host_document::WindowCaptureMode::TextWithScreenshotFallback
+        );
+        assert_eq!(decoded.window_context_text_limit, 3500);
+        assert_eq!(decoded.window_context_screenshot_threshold, 300);
+
+        let serialized = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(serialized.get("windowContextEnabled"), Some(&json!(true)));
+        assert_eq!(
+            serialized.get("windowContextMode"),
+            Some(&json!("textWithScreenshotFallback"))
+        );
+        let roundtripped: UserPreferences = serde_json::from_value(serialized).unwrap();
+        assert!(roundtripped.window_context_enabled);
+        assert_eq!(
+            roundtripped.window_context_mode,
+            crate::host_document::WindowCaptureMode::TextWithScreenshotFallback
+        );
     }
 }

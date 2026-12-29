@@ -316,6 +316,37 @@ pub fn compile_dictation_prompt(req: &PromptCompileRequest<'_>) -> CompiledPromp
     }
 }
 
+/// Injects ephemeral foreground-window text or screenshot instructions into Plane 2 (`user`)
+/// so Plane 1 (`system`) remains KV-cache-stable across turns. No-op when both are absent.
+pub(crate) fn apply_window_reference(
+    compiled: &mut CompiledPrompt,
+    window: Option<&crate::host_document::WindowContext>,
+    text_limit: u32,
+    has_screenshot: bool,
+) {
+    let mut additions = Vec::new();
+    if let Some(block) = window.and_then(|ctx| prompts::window_context_block(ctx, text_limit)) {
+        additions.push(format!(
+            "{}\n{block}",
+            prompts::WINDOW_CONTEXT_INSTRUCTION
+        ));
+    }
+    if has_screenshot {
+        additions.push(crate::host_document::WINDOW_SCREENSHOT_INSTRUCTION.to_string());
+    }
+    if additions.is_empty() {
+        return;
+    }
+    let prefix = additions.join("\n\n");
+    if let Some(pos) = compiled.user.find("<speech>") {
+        compiled.user.insert_str(pos, &format!("{prefix}\n\n"));
+    } else if compiled.user.is_empty() {
+        compiled.user = prefix;
+    } else {
+        compiled.user = format!("{prefix}\n\n{}", compiled.user);
+    }
+}
+
 /// Strips legacy inline placeholders and embedded material markers from a style prompt.
 fn strip_style_boilerplate(style_prompt: &str, materials_marker: &str) -> String {
     let without_materials = style_prompt.replace(materials_marker, "");
@@ -1300,5 +1331,70 @@ mod clean_slate_architecture_tests {
             assert!(user_a.contains("<scene>应用：Notes</scene>"));
             assert!(user_b.contains("<scene>应用：Mail</scene>"));
         }
+    }
+
+    #[test]
+    fn window_context_keeps_system_kv_cache_stable_and_injects_into_user_plane() {
+        let style = prompts::system_prompt(PolishMode::Structured);
+        let mut base = DictationContext::default();
+        base.polish.style_system_prompt = style;
+        base.polish.front_app = Some("Slack".into());
+        let (sys_plain, user_plain) = base.effective_polish_prompts("测试文本");
+
+        let mut with_window = base.clone();
+        with_window.polish.window_context = Some(crate::host_document::WindowContext {
+            title: Some("#eng".into()),
+            domain: None,
+            visible_text: "Discussing Qwen3-ASR and GPUI migration".into(),
+        });
+        let (sys_win, user_win) = with_window.effective_polish_prompts("测试文本");
+
+        assert_eq!(sys_plain, sys_win, "Plane 1 system prompt must stay KV-cache identical");
+        assert!(!user_plain.contains("<window_context>"));
+        assert!(user_win.contains("<window_context>"));
+        assert!(user_win.contains("Qwen3-ASR"));
+        assert!(
+            user_win.find("<window_context>").unwrap() < user_win.find("<speech>").unwrap(),
+            "window_context should precede <speech>"
+        );
+    }
+
+    #[test]
+    fn omni_prompts_never_advertise_unattached_window_screenshot() {
+        let mut ctx = DictationContext::default();
+        ctx.polish.front_app = Some("Notes".into());
+        ctx.polish.window_screenshot =
+            crate::host_document::WindowScreenshot::from_png(b"\x89PNG\r\n\x1a\n1234");
+        let (_sys, user) = ctx.effective_omni_prompts(false);
+        assert!(
+            !user.contains(crate::host_document::WINDOW_SCREENSHOT_INSTRUCTION),
+            "Omni prompt must not claim an image is attached when none is sent"
+        );
+    }
+
+    #[test]
+    fn revoked_document_permission_strips_window_context_and_screenshot() {
+        let authority = std::sync::Arc::new(crate::host_document::permission::DocumentAuthority::default());
+        let permit = authority.permit();
+        let mut ctx = DictationContext::default();
+        ctx.polish.front_app = Some("Notes".into());
+        ctx.polish.window_context = Some(crate::host_document::WindowContext {
+            title: Some("Secret".into()),
+            domain: None,
+            visible_text: "sensitive window content".into(),
+        });
+        ctx.polish.window_screenshot =
+            crate::host_document::WindowScreenshot::from_png(b"\x89PNG\r\n\x1a\n1234");
+        ctx.document_permission = Some(permit);
+        assert!(ctx.document_request_permit().is_some());
+        assert!(ctx.effective_polish_prompts("hi").1.contains("<window_context>"));
+
+        authority.invalidate();
+        assert!(ctx.document_request_permit().is_none());
+        assert!(ctx.request_window_context().is_none());
+        assert!(ctx.request_window_screenshot().is_none());
+        let (_sys, user) = ctx.effective_polish_prompts("hi");
+        assert!(!user.contains("<window_context>"));
+        assert!(!user.contains(crate::host_document::WINDOW_SCREENSHOT_INSTRUCTION));
     }
 }

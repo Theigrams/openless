@@ -198,6 +198,42 @@ pub enum LLMError {
     CodexAuth(String),
 }
 
+fn compiled_messages_for_format(
+    format: LlmRequestFormat,
+    system: &str,
+    user: &str,
+    screenshot: Option<&crate::host_document::WindowScreenshot>,
+) -> Vec<Value> {
+    let user_content = match screenshot {
+        Some(screenshot) => match format {
+            LlmRequestFormat::ChatCompletions => json!([
+                {"type": "text", "text": user},
+                {"type": "image_url", "image_url": {"url": screenshot.data_url()}},
+            ]),
+            LlmRequestFormat::Responses => json!([
+                {"type": "input_text", "text": user},
+                {"type": "input_image", "image_url": screenshot.data_url(), "detail": "auto"},
+            ]),
+            LlmRequestFormat::Messages => json!([
+                {"type": "text", "text": user},
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": screenshot.base64(),
+                    }
+                },
+            ]),
+        },
+        None => json!(user),
+    };
+    vec![
+        json!({"role": "system", "content": system}),
+        json!({"role": "user", "content": user_content}),
+    ]
+}
+
 pub(crate) fn llm_error_from_reqwest(error: reqwest::Error) -> LLMError {
     if error.is_timeout() {
         LLMError::Timeout
@@ -253,6 +289,7 @@ impl ActiveLLMProvider {
             user,
             input_chars,
             true,
+            None,
             on_delta,
             should_cancel,
         )
@@ -264,17 +301,22 @@ impl ActiveLLMProvider {
         system: String,
         user: String,
         input_chars: usize,
+        screenshot: Option<&crate::host_document::WindowScreenshot>,
     ) -> Result<String, LLMError> {
         match self {
             Self::OpenAI(p) => {
-                p.chat_completion(&system, &user, polish_total_timeout_secs(input_chars))
+                let messages =
+                    compiled_messages_for_format(p.config.protocol.format, &system, &user, screenshot);
+                p.chat_completion_messages(messages, polish_total_timeout_secs(input_chars))
                     .await
             }
             Self::Codex(p) => {
-                let messages = vec![
-                    json!({"role":"system", "content":system}),
-                    json!({"role":"user", "content":user}),
-                ];
+                let messages = compiled_messages_for_format(
+                    LlmRequestFormat::Responses,
+                    &system,
+                    &user,
+                    screenshot,
+                );
                 p.codex_responses(messages, |_| {}, || false).await
             }
         }
@@ -286,6 +328,7 @@ impl ActiveLLMProvider {
         user: String,
         input_chars: usize,
         strict_finish_check: bool,
+        screenshot: Option<&crate::host_document::WindowScreenshot>,
         on_delta: F,
         should_cancel: C,
     ) -> Result<String, LLMError>
@@ -293,12 +336,10 @@ impl ActiveLLMProvider {
         F: Fn(&str) + Send + Sync,
         C: Fn() -> bool + Send + Sync,
     {
-        let messages = vec![
-            json!({"role":"system", "content":system}),
-            json!({"role":"user", "content":user}),
-        ];
         match self {
             Self::OpenAI(p) => {
+                let messages =
+                    compiled_messages_for_format(p.config.protocol.format, &system, &user, screenshot);
                 p.chat_completion_messages_streaming_checked(
                     messages,
                     StreamingTimeouts::for_input(input_chars),
@@ -308,7 +349,15 @@ impl ActiveLLMProvider {
                 )
                 .await
             }
-            Self::Codex(p) => p.codex_responses(messages, on_delta, should_cancel).await,
+            Self::Codex(p) => {
+                let messages = compiled_messages_for_format(
+                    LlmRequestFormat::Responses,
+                    &system,
+                    &user,
+                    screenshot,
+                );
+                p.codex_responses(messages, on_delta, should_cancel).await
+            }
         }
     }
 
@@ -1939,16 +1988,50 @@ fn codex_input_from_chat_messages(messages: &[Value]) -> Vec<Value> {
         .iter()
         .filter_map(|message| {
             let role = message.get("role").and_then(|v| v.as_str())?;
-            let text = message.get("content").and_then(|v| v.as_str())?;
             let (codex_role, content_type) = match role {
                 "system" => ("developer", "input_text"),
                 "assistant" => ("assistant", "output_text"),
                 _ => ("user", "input_text"),
             };
+            let content = message.get("content")?;
+            let parts = if let Some(text) = content.as_str() {
+                vec![json!({ "type": content_type, "text": text })]
+            } else if let Some(items) = content.as_array() {
+                let converted: Vec<Value> = items
+                    .iter()
+                    .filter_map(|part| {
+                        let kind = part.get("type").and_then(|v| v.as_str())?;
+                        match kind {
+                            "text" | "input_text" | "output_text" => {
+                                let text = part.get("text").and_then(|v| v.as_str())?;
+                                Some(json!({ "type": content_type, "text": text }))
+                            }
+                            "input_image" => {
+                                let url = part.get("image_url").and_then(|v| v.as_str())?;
+                                Some(json!({ "type": "input_image", "image_url": url }))
+                            }
+                            "image_url" => {
+                                let url = part
+                                    .get("image_url")
+                                    .and_then(|v| v.get("url"))
+                                    .and_then(|v| v.as_str())?;
+                                Some(json!({ "type": "input_image", "image_url": url }))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                if converted.is_empty() {
+                    return None;
+                }
+                converted
+            } else {
+                return None;
+            };
             Some(json!({
                 "type": "message",
                 "role": codex_role,
-                "content": [{ "type": content_type, "text": text }],
+                "content": parts,
             }))
         })
         .collect()
@@ -5494,5 +5577,52 @@ mod tests {
         assert_eq!(output, "最终文本。");
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn compiled_messages_and_codex_conversion_preserve_screenshot_across_all_formats() {
+        let png = crate::host_document::WindowScreenshot::from_png(b"\x89PNG\r\n\x1a\n1234")
+            .expect("valid png prefix");
+
+        // Chat Completions format
+        let chat = compiled_messages_for_format(
+            LlmRequestFormat::ChatCompletions,
+            "sys",
+            "hello dictation",
+            Some(&png),
+        );
+        assert_eq!(chat[1]["content"][0]["type"], "text");
+        assert_eq!(chat[1]["content"][1]["type"], "image_url");
+
+        // OpenAI Responses & Codex conversion must preserve BOTH text and input_image
+        let resp = compiled_messages_for_format(
+            LlmRequestFormat::Responses,
+            "sys",
+            "hello dictation",
+            Some(&png),
+        );
+        assert_eq!(resp[1]["content"][0]["type"], "input_text");
+        assert_eq!(resp[1]["content"][1]["type"], "input_image");
+        let codex = codex_input_from_chat_messages(&resp);
+        assert_eq!(codex.len(), 2, "Codex conversion must never drop user message");
+        assert_eq!(codex[1]["role"], "user");
+        assert_eq!(codex[1]["content"][0]["type"], "input_text");
+        assert_eq!(codex[1]["content"][0]["text"], "hello dictation");
+        assert_eq!(codex[1]["content"][1]["type"], "input_image");
+        assert!(codex[1]["content"][1]["image_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("data:image/png;base64,")));
+
+        // Anthropic Messages format
+        let anthropic = compiled_messages_for_format(
+            LlmRequestFormat::Messages,
+            "sys",
+            "hello dictation",
+            Some(&png),
+        );
+        assert_eq!(anthropic[1]["content"][0]["type"], "text");
+        assert_eq!(anthropic[1]["content"][1]["type"], "image");
+        assert_eq!(anthropic[1]["content"][1]["source"]["type"], "base64");
+        assert_eq!(anthropic[1]["content"][1]["source"]["media_type"], "image/png");
     }
 }

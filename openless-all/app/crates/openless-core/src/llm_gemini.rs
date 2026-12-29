@@ -77,6 +77,22 @@ impl GeminiConfig {
     }
 }
 
+fn attach_window_image(
+    contents: &mut [Value],
+    screenshot: Option<&crate::host_document::WindowScreenshot>,
+) {
+    if let (Some(screenshot), Some(turn)) = (screenshot, contents.last_mut()) {
+        if let Some(parts) = turn["parts"].as_array_mut() {
+            parts.push(json!({
+                "inlineData": {
+                    "mimeType": "image/png",
+                    "data": screenshot.base64(),
+                }
+            }));
+        }
+    }
+}
+
 pub struct GeminiProvider {
     config: GeminiConfig,
     client: reqwest::Client,
@@ -134,15 +150,17 @@ impl GeminiProvider {
                 translation_target_language: None,
             },
         );
-        self.complete_compiled(compiled.system, compiled.user).await
+        self.complete_compiled(compiled.system, compiled.user, None).await
     }
 
     pub(crate) async fn complete_compiled(
         &self,
         system_prompt: String,
         user_prompt: String,
+        screenshot: Option<&crate::host_document::WindowScreenshot>,
     ) -> Result<String, LLMError> {
-        let contents = vec![user_content(&user_prompt)];
+        let mut contents = vec![user_content(&user_prompt)];
+        attach_window_image(&mut contents, screenshot);
         let body = self.build_generate_body(&system_prompt, contents);
         let url = generate_content_url(&self.config.base_url, &self.config.model);
 
@@ -200,7 +218,25 @@ impl GeminiProvider {
         F: Fn(&str) + Send + Sync,
         C: Fn() -> bool + Send + Sync,
     {
-        let body = self.build_generate_body(&system, vec![user_content(&user)]);
+        self.complete_compiled_streaming(system, user, None, on_delta, should_cancel)
+            .await
+    }
+
+    pub(crate) async fn complete_compiled_streaming<F, C>(
+        &self,
+        system: String,
+        user: String,
+        screenshot: Option<&crate::host_document::WindowScreenshot>,
+        on_delta: F,
+        should_cancel: C,
+    ) -> Result<String, LLMError>
+    where
+        F: Fn(&str) + Send + Sync,
+        C: Fn() -> bool + Send + Sync,
+    {
+        let mut contents = vec![user_content(&user)];
+        attach_window_image(&mut contents, screenshot);
+        let body = self.build_generate_body(&system, contents);
         let url = stream_generate_content_url(&self.config.base_url, &self.config.model);
         self.send_streaming(&url, &body, on_delta, should_cancel)
             .await

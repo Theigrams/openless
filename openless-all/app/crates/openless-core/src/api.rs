@@ -11907,12 +11907,33 @@ impl OpenLessBackend {
             .filter(|id| !id.trim().is_empty());
         // Capture target metadata and optional AX context in parallel so slow UI
         // accessibility trees do not serialize ahead of microphone promotion.
-        let allow_document_context = document_permission
+        let permit_valid = document_permission
             .as_ref()
             .is_some_and(|permit| permit.is_valid());
+        let allow_document_context = preferences.cursor_context_enabled && permit_valid;
         let need_host_capture = options.front_app.is_none()
             || (preferences.cursor_context_enabled && options.cursor_context.is_none());
-        let (input_location, document_context, host_capture) = tokio::join!(
+        let pipeline_mode_preview = crate::shared_types::effective_pipeline_mode(
+            preferences.multimodal_pipeline_enabled,
+            preferences.pipeline_mode,
+        );
+        let effective_window_mode = if pipeline_mode_preview == crate::shared_types::PipelineMode::Multimodal {
+            // Omni audio path does not attach PNG screenshots; downgrade fallback to text-only,
+            // and skip pure-screenshot capture so we don't discard AX text or waste a capture.
+            match preferences.window_context_mode {
+                crate::host_document::WindowCaptureMode::Screenshot => None,
+                _ => Some(crate::host_document::WindowCaptureMode::Text),
+            }
+        } else {
+            Some(preferences.window_context_mode)
+        };
+        let allow_window_context =
+            foreground_output && preferences.window_context_enabled && permit_valid && effective_window_mode.is_some();
+        let window_mode = effective_window_mode.unwrap_or_default();
+        let window_screenshot_threshold = crate::host_document::clamp_window_screenshot_threshold(
+            preferences.window_context_screenshot_threshold,
+        );
+        let (input_location, document_context, window_capture, host_capture) = tokio::join!(
             async {
                 if foreground_output && preferences.cursor_context_enabled {
                     host_context.capture_input_location().await
@@ -11923,6 +11944,15 @@ impl OpenLessBackend {
             async {
                 if foreground_output && allow_document_context {
                     host_context.capture_document_context().await
+                } else {
+                    None
+                }
+            },
+            async {
+                if allow_window_context {
+                    host_context
+                        .capture_window_with_mode(window_mode, window_screenshot_threshold)
+                        .await
                 } else {
                     None
                 }
@@ -12037,6 +12067,17 @@ impl OpenLessBackend {
             context = context.with_style_selection(DictationStyleSelection::SkipAuto)?;
         }
         context.polish.document_context = document_context;
+        context.polish.window_context_requested = allow_window_context;
+        if let Some(capture) = window_capture {
+            match capture {
+                crate::host_document::WindowCapture::Text(window) => {
+                    context.polish.window_context = Some(window);
+                }
+                crate::host_document::WindowCapture::Screenshot(screenshot) => {
+                    context.polish.window_screenshot = Some(screenshot);
+                }
+            }
+        }
         context.document_permission = document_permission;
         if foreground_output {
             context.polish.input_scene_prefix = Some(input_scene_prefix);

@@ -169,6 +169,11 @@ pub struct DictationPolishContext {
     pub prior_turns: Vec<PolishHistoryTurn>,
     /// Structured request-only text; never persisted or used as the transcript.
     pub document_context: Option<crate::host_document::CursorContext>,
+    /// Ephemeral foreground-window context captured outside the input field.
+    pub window_context_requested: bool,
+    pub window_context: Option<crate::host_document::WindowContext>,
+    pub window_context_text_limit: u32,
+    pub window_screenshot: Option<crate::host_document::WindowScreenshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -472,6 +477,12 @@ impl DictationContext {
                 front_app: options.front_app.clone().and_then(non_blank_owned),
                 cursor_context: options.cursor_context.clone().and_then(non_blank_owned),
                 prior_turns,
+                window_context_requested: false,
+                window_context: None,
+                window_context_text_limit: crate::host_document::clamp_window_context_text_limit(
+                    preferences.window_context_text_limit,
+                ),
+                window_screenshot: None,
             },
             insertion: DictationInsertionContext::from_preferences(
                 preferences,
@@ -683,7 +694,7 @@ impl DictationContext {
             .polish
             .translation_active
             .then_some(self.polish.translation_target_language.as_str());
-        let compiled = crate::prompt_compose::compile_dictation_prompt(
+        let mut compiled = crate::prompt_compose::compile_dictation_prompt(
             &crate::prompt_compose::PromptCompileRequest {
                 input_kind,
                 input_text: raw_text,
@@ -701,6 +712,14 @@ impl DictationContext {
                 translation_target_language: translation_target,
             },
         );
+        if foreground_scene && !self.polish.edit_plan_input && !self.polish.direct_system_prompt {
+            crate::prompt_compose::apply_window_reference(
+                &mut compiled,
+                self.request_window_context(),
+                self.polish.window_context_text_limit,
+                self.request_window_screenshot().is_some(),
+            );
+        }
         (compiled.system, compiled.user)
     }
 
@@ -722,7 +741,7 @@ impl DictationContext {
             .polish
             .translation_active
             .then_some(self.polish.translation_target_language.as_str());
-        let compiled = crate::prompt_compose::compile_dictation_prompt(
+        let mut compiled = crate::prompt_compose::compile_dictation_prompt(
             &crate::prompt_compose::PromptCompileRequest {
                 input_kind: crate::prompt_compose::PromptInputKind::AudioStream,
                 input_text: "",
@@ -740,6 +759,15 @@ impl DictationContext {
                 translation_target_language: translation_target,
             },
         );
+        if foreground_scene {
+            // Omni audio requests do not attach PNG screenshots; never advertise an unattached image.
+            crate::prompt_compose::apply_window_reference(
+                &mut compiled,
+                self.request_window_context(),
+                self.polish.window_context_text_limit,
+                false,
+            );
+        }
         (compiled.system, compiled.user)
     }
 
@@ -781,16 +809,58 @@ impl DictationContext {
         if self.document_permission.as_ref().is_some_and(|permit| !permit.is_valid()) {
             self.polish.document_context = None;
             self.polish.cursor_context = None;
+            self.polish.window_context = None;
+            self.polish.window_screenshot = None;
         }
+    }
+
+    pub(crate) fn request_window_context(&self) -> Option<&crate::host_document::WindowContext> {
+        if self
+            .document_permission
+            .as_ref()
+            .is_some_and(|permit| !permit.is_valid())
+        {
+            return None;
+        }
+        self.polish.window_context.as_ref()
+    }
+
+    pub(crate) fn request_window_screenshot(
+        &self,
+    ) -> Option<&crate::host_document::WindowScreenshot> {
+        if self
+            .document_permission
+            .as_ref()
+            .is_some_and(|permit| !permit.is_valid())
+        {
+            return None;
+        }
+        self.polish.window_screenshot.as_ref()
     }
 
     pub(crate) fn document_request_permit(
         &self,
     ) -> Option<crate::host_document::permission::DocumentPermit> {
-        let has_data = self.polish.document_context.as_ref().is_some_and(|context| !context.is_empty())
-            || self.polish.cursor_context.as_ref().is_some_and(|text| !text.trim().is_empty());
-        self.document_permission.as_ref()
-            .filter(|permit| has_data && permit.is_valid()).cloned()
+        let has_data = self
+            .polish
+            .document_context
+            .as_ref()
+            .is_some_and(|context| !context.is_empty())
+            || self
+                .polish
+                .cursor_context
+                .as_ref()
+                .is_some_and(|text| !text.trim().is_empty())
+            || self
+                .polish
+                .window_context
+                .as_ref()
+                .is_some_and(|w| !w.visible_text.trim().is_empty())
+            || self.polish.window_screenshot.is_some();
+        self.document_permission
+            .as_ref()
+            .filter(|permit| has_data && permit.is_valid())
+            .cloned()
     }
 
     /// Build the exact static system prompt captured for this session.
