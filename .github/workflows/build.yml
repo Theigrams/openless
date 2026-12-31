@@ -9,9 +9,6 @@ name: Build
 # share 100% of the build logic, toolchains, and caches.
 
 on:
-  schedule:
-    # Warm release caches daily at 04:00 Beijing time on the default branch.
-    - cron: '0 20 * * *'
   workflow_dispatch:
     inputs:
       platform:
@@ -509,3 +506,4 @@ jobs:
       source_sha: ${{ needs.plan.outputs.source_sha }}
       mode: ${{ needs.plan.outputs.mode }}
       remote_objects: ${{ inputs.full_beta || vars.OPENLESS_LINUX_REMOTE_OBJECTS == 'true' }}
+
