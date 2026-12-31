@@ -1,6 +1,6 @@
 //! Newest-first dictation history with retention and count caps.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::fs_ops as fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -10,11 +10,116 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::config::{Clock, SystemClock};
 use crate::dictation_references::{self, Reference, ReferenceKind};
 use crate::errors::{BackendError, BackendErrorCode};
-use crate::persistence::atomic_write;
+use crate::host_document::{
+    WindowContext, WindowScreenshot, WINDOW_SCREENSHOT_MAX_BYTES,
+};
+use crate::persistence::{atomic_write, persistence_error};
 use crate::types::{DictationSession, HistoryReference, HistoryReferenceKind, HistorySource};
 
 pub const HISTORY_CAP: usize = 200;
 const HISTORY_MATERIALS_DIR: &str = "history-materials";
+const HISTORY_WINDOW_CONTEXT_DIR: &str = "history-window-context";
+
+/// Local-only foreground window context attached to a dictation request.
+/// Stored as sidecar files in `history-window-context/` and never enters E2EE sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryWindowContext {
+    Screenshot(WindowScreenshot),
+    AccessibilityText(WindowContext),
+    NotAttached,
+    ImageRejected,
+}
+
+impl HistoryWindowContext {
+    pub fn from_attachment(
+        text: Option<&WindowContext>,
+        image: Option<&WindowScreenshot>,
+        text_limit: u32,
+    ) -> Option<Self> {
+        image
+            .cloned()
+            .map(Self::Screenshot)
+            .or_else(|| text.and_then(|t| t.for_prompt(text_limit)).map(Self::AccessibilityText))
+    }
+
+    pub fn kind(&self) -> HistoryWindowContextKind {
+        match self {
+            Self::Screenshot(_) => HistoryWindowContextKind::Screenshot,
+            Self::AccessibilityText(_) => HistoryWindowContextKind::AccessibilityText,
+            Self::NotAttached => HistoryWindowContextKind::NotAttached,
+            Self::ImageRejected => HistoryWindowContextKind::ImageRejected,
+        }
+    }
+
+    pub fn preview(self) -> HistoryWindowContextPreview {
+        match self {
+            Self::Screenshot(image) => HistoryWindowContextPreview::Screenshot {
+                image: image.data_url(),
+            },
+            Self::AccessibilityText(text) => HistoryWindowContextPreview::AccessibilityText { text },
+            Self::NotAttached => HistoryWindowContextPreview::NotAttached,
+            Self::ImageRejected => HistoryWindowContextPreview::ImageRejected,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HistoryWindowContextKind {
+    Screenshot,
+    AccessibilityText,
+    NotAttached,
+    ImageRejected,
+}
+
+impl HistoryWindowContextKind {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Screenshot => "png",
+            Self::AccessibilityText => "json",
+            Self::NotAttached => "none",
+            Self::ImageRejected => "rejected",
+        }
+    }
+
+    fn from_extension(extension: &str) -> Option<Self> {
+        match extension {
+            "png" => Some(Self::Screenshot),
+            "json" => Some(Self::AccessibilityText),
+            "none" => Some(Self::NotAttached),
+            "rejected" => Some(Self::ImageRejected),
+            _ => None,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum HistoryWindowContextPreview {
+    Screenshot { image: String },
+    AccessibilityText { text: WindowContext },
+    NotAttached,
+    ImageRejected,
+}
+
+pub fn history_window_context_root(data_dir: &Path) -> PathBuf {
+    data_dir.join(HISTORY_WINDOW_CONTEXT_DIR)
+}
+
+pub fn remove_history_window_context(data_dir: &Path, session_id: &str) {
+    if !is_safe_history_session_id(session_id) {
+        return;
+    }
+    let dir = history_window_context_root(data_dir);
+    for ext in ["png", "json", "none", "rejected"] {
+        let path = dir.join(format!("{session_id}.{ext}"));
+        if fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
 const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "heic",
 ];
@@ -494,6 +599,7 @@ impl HistoryStore {
                 let _ = removed;
                 if let Some(data_dir) = self.data_dir() {
                     remove_history_materials(data_dir, id);
+                    remove_history_window_context(data_dir, id);
                 }
                 Ok(())
             },
@@ -579,6 +685,7 @@ impl HistoryStore {
                 if let Some(data_dir) = self.data_dir() {
                     for id in &removed_ids {
                         remove_history_materials(data_dir, id);
+                        remove_history_window_context(data_dir, id);
                     }
                 }
                 Ok(removed_ids)
@@ -593,8 +700,138 @@ impl HistoryStore {
         for id in before_ids {
             if !kept.iter().any(|kept_id| kept_id == id) {
                 remove_history_materials(data_dir, id);
+                remove_history_window_context(data_dir, id);
             }
         }
+    }
+
+    fn window_context_files(&self) -> Vec<(String, HistoryWindowContextKind, PathBuf)> {
+        let Some(data_dir) = self.data_dir() else {
+            return Vec::new();
+        };
+        let dir = history_window_context_root(data_dir);
+        fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).ok()?;
+                if !meta.is_file() || meta.file_type().is_symlink() {
+                    return None;
+                }
+                let id = path.file_stem()?.to_str()?.to_owned();
+                if !is_safe_history_session_id(&id) {
+                    return None;
+                }
+                let kind = HistoryWindowContextKind::from_extension(path.extension()?.to_str()?)?;
+                Some((id, kind, path))
+            })
+            .collect()
+    }
+
+    pub fn save_window_context(
+        &self,
+        id: &str,
+        context: &HistoryWindowContext,
+    ) -> Result<(), BackendError> {
+        if !is_safe_history_session_id(id) {
+            return Err(persistence_error("invalid local window context identifier"));
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return Ok(());
+        };
+        let _guard = self.lock_store()?;
+        let dir = history_window_context_root(data_dir);
+        fs::create_dir_all(&dir).map_err(|_| persistence_error("create local window context dir"))?;
+        let _ = crate::fs_ops::set_private_directory_permissions(&dir);
+        let path = dir.join(format!("{id}.{}", context.kind().extension()));
+        match context {
+            HistoryWindowContext::Screenshot(image) => atomic_write(&path, image.png())?,
+            HistoryWindowContext::AccessibilityText(text) => atomic_write(
+                &path,
+                &serde_json::to_vec(text)
+                    .map_err(|_| persistence_error("encode local window text"))?,
+            )?,
+            HistoryWindowContext::NotAttached | HistoryWindowContext::ImageRejected => {
+                atomic_write(&path, &[])?
+            }
+        }
+        for (entry_id, _, existing) in self.window_context_files() {
+            if entry_id == id && existing != path {
+                let _ = fs::remove_file(&existing);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn window_context_kinds(
+        &self,
+    ) -> Result<BTreeMap<String, HistoryWindowContextKind>, BackendError> {
+        let _guard = self.lock_store()?;
+        let sessions = self.read_locked()?;
+        let ids: HashSet<&str> = sessions.iter().map(|entry| entry.id.as_str()).collect();
+        Ok(self
+            .window_context_files()
+            .into_iter()
+            .filter(|(id, _, _)| ids.contains(id.as_str()))
+            .map(|(id, kind, _)| (id, kind))
+            .collect())
+    }
+
+    pub fn window_context_file_path(&self, id: &str) -> Option<PathBuf> {
+        if !is_safe_history_session_id(id) {
+            return None;
+        }
+        self.window_context_files()
+            .into_iter()
+            .find(|(entry_id, _, _)| entry_id == id)
+            .map(|(_, _, path)| path)
+    }
+
+    pub fn read_window_context(
+        &self,
+        id: &str,
+    ) -> Result<Option<HistoryWindowContext>, BackendError> {
+        if !is_safe_history_session_id(id) {
+            return Ok(None);
+        }
+        let _guard = self.lock_store()?;
+        if !self.read_locked()?.iter().any(|entry| entry.id == id) {
+            return Ok(None);
+        }
+        let Some((_, kind, path)) = self
+            .window_context_files()
+            .into_iter()
+            .find(|(entry_id, _, _)| entry_id == id)
+        else {
+            return Ok(None);
+        };
+        let read_bounded = || -> Result<Vec<u8>, BackendError> {
+            let file =
+                fs::open_file(&path).map_err(|_| persistence_error("open local window context"))?;
+            let mut bytes = Vec::new();
+            file.take(WINDOW_SCREENSHOT_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| persistence_error("read local window context"))?;
+            if bytes.len() > WINDOW_SCREENSHOT_MAX_BYTES {
+                return Err(persistence_error("local window context too large"));
+            }
+            Ok(bytes)
+        };
+        let context = match kind {
+            HistoryWindowContextKind::Screenshot => HistoryWindowContext::Screenshot(
+                WindowScreenshot::from_png(&read_bounded()?)
+                    .ok_or_else(|| persistence_error("decode local window screenshot"))?,
+            ),
+            HistoryWindowContextKind::AccessibilityText => HistoryWindowContext::AccessibilityText(
+                serde_json::from_slice(&read_bounded()?)
+                    .map_err(|_| persistence_error("decode local window text"))?,
+            ),
+            HistoryWindowContextKind::NotAttached => HistoryWindowContext::NotAttached,
+            HistoryWindowContextKind::ImageRejected => HistoryWindowContext::ImageRejected,
+        };
+        Ok(Some(context))
     }
 
     /// Execute source validation and its sink under the history write lock.
@@ -1097,6 +1334,85 @@ mod tests {
         assert_eq!(updated.references[0].image_index, Some(1));
         assert_eq!(updated.references[0].stored_file, None);
         assert!(!stored_path.exists());
+
+        let _ = crate::fs_ops::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn window_context_sidecars_roundtrip_and_cleanup_on_delete_and_clear() {
+        let root = std::env::temp_dir().join(format!(
+            "openless-history-winctx-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = root.join("data");
+        let store = HistoryStore::at_data_dir(&data_dir);
+
+        let text_id = uuid::Uuid::new_v4().to_string();
+        let img_id = uuid::Uuid::new_v4().to_string();
+        let none_id = uuid::Uuid::new_v4().to_string();
+        let now = chrono::Utc::now().to_rfc3339();
+
+        store
+            .append_with_retention(session(&text_id, now.clone()), 0, None)
+            .unwrap();
+        store
+            .append_with_retention(session(&img_id, now.clone()), 0, None)
+            .unwrap();
+        store
+            .append_with_retention(session(&none_id, now), 0, None)
+            .unwrap();
+
+        let text_ctx = HistoryWindowContext::AccessibilityText(WindowContext {
+            title: Some("README.md".into()),
+            domain: Some("github.com".into()),
+            visible_text: "VoxtNew and SGLang".into(),
+        });
+        let png = b"\x89PNG\r\n\x1a\nfake-png-payload".to_vec();
+        let img_ctx =
+            HistoryWindowContext::Screenshot(WindowScreenshot::from_png(&png).unwrap());
+
+        store.save_window_context(&text_id, &text_ctx).unwrap();
+        store.save_window_context(&img_id, &img_ctx).unwrap();
+        store
+            .save_window_context(&none_id, &HistoryWindowContext::NotAttached)
+            .unwrap();
+
+        let kinds = store.window_context_kinds().unwrap();
+        assert_eq!(
+            kinds.get(&text_id),
+            Some(&HistoryWindowContextKind::AccessibilityText)
+        );
+        assert_eq!(
+            kinds.get(&img_id),
+            Some(&HistoryWindowContextKind::Screenshot)
+        );
+        assert_eq!(
+            kinds.get(&none_id),
+            Some(&HistoryWindowContextKind::NotAttached)
+        );
+        assert_eq!(store.read_window_context(&text_id).unwrap(), Some(text_ctx));
+        assert_eq!(store.read_window_context(&img_id).unwrap(), Some(img_ctx));
+        assert_eq!(
+            store.read_window_context(&none_id).unwrap(),
+            Some(HistoryWindowContext::NotAttached)
+        );
+
+        // Deleting one session removes its sidecar.
+        store.delete(&img_id).unwrap();
+        assert!(store.read_window_context(&img_id).unwrap().is_none());
+        assert!(!history_window_context_root(&data_dir)
+            .join(format!("{img_id}.png"))
+            .exists());
+
+        // Clearing remaining sessions removes their sidecars too.
+        store.clear().unwrap();
+        assert!(store.window_context_kinds().unwrap().is_empty());
+        assert!(!history_window_context_root(&data_dir)
+            .join(format!("{text_id}.json"))
+            .exists());
+        assert!(!history_window_context_root(&data_dir)
+            .join(format!("{none_id}.none"))
+            .exists());
 
         let _ = crate::fs_ops::remove_dir_all(&root);
     }

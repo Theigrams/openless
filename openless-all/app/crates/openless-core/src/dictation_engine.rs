@@ -146,6 +146,7 @@ struct PipelineResources {
     transcription: Option<Arc<dyn TranscriptionSession>>,
     buffered: Option<Arc<BufferedTranscriptionSession>>,
     prepared: Option<Arc<dyn PreparedTranscription>>,
+    live_polish: Option<Arc<crate::live_polish::LivePolishCoordinator>>,
 }
 
 impl PipelineSession {
@@ -178,7 +179,16 @@ impl PipelineSession {
         *self
             .context
             .write()
-            .expect("pipeline context lock poisoned") = context;
+            .expect("pipeline context lock poisoned") = Arc::clone(&context);
+        if let Some(live_polish) = self
+            .resources
+            .lock()
+            .expect("pipeline resource lock poisoned")
+            .live_polish
+            .clone()
+        {
+            live_polish.update_context(context);
+        }
         Ok(())
     }
 }
@@ -285,6 +295,7 @@ impl DictationEngine for PipelineDictationEngine {
     ) -> BoxFuture<'static, Result<(), BackendError>> {
         let recorder = Arc::clone(&self.recorder);
         let transcription_engine = Arc::clone(&self.transcription);
+        let polisher = Arc::clone(&self.polisher);
         let sessions = Arc::clone(&self.sessions);
         let pending_captures = Arc::clone(&self.pending_captures);
         let async_startup_spawner = self.async_startup_spawner.clone();
@@ -322,7 +333,19 @@ impl DictationEngine for PipelineDictationEngine {
                 ));
             }
             let stable = context.recording.transcribe_after_stop;
-            let spill_to_archive = stable && context.recording.archive_processed;
+            // Stable mode strictly promises zero ASR requests before Stop.
+            // Speculative batch chunking/pause-final applies only when Stable mode is OFF
+            // and the active ASR provider is a batch HTTP upload endpoint.
+            let speculative_batch = !stable
+                && context.pipeline_mode != crate::shared_types::PipelineMode::Multimodal
+                && context.output_target != DictationOutputTarget::Qa
+                && async_startup_spawner.is_some()
+                && crate::provider_rules::is_batch_upload_asr(
+                    &context.asr.provider_type,
+                    context.asr.model.as_deref(),
+                );
+            let buffer_before_stop = stable || speculative_batch;
+            let spill_to_archive = buffer_before_stop && context.recording.archive_processed;
             let has_local_fallback = context.asr_fallback.is_some();
             let has_asr_backups = context.recording.archive_processed && context.can_retry_asr();
             let primary_asr_type = context.asr.provider_type.clone();
@@ -330,12 +353,28 @@ impl DictationEngine for PipelineDictationEngine {
                 has_asr_backups
                     && crate::channel_failover::asr_failure_allows_backup(&primary_asr_type, error)
             };
-            let transcript_partials: Arc<dyn TextStreamSink> = if stable {
+            let live_polish = if context.pipeline_mode
+                != crate::shared_types::PipelineMode::Multimodal
+                && crate::live_polish::LivePolishCoordinator::eligible(&context)
+            {
+                async_startup_spawner.as_ref().map(|spawner| {
+                    Arc::new(crate::live_polish::LivePolishCoordinator::new(
+                        Arc::clone(&polisher),
+                        Arc::clone(spawner),
+                        Arc::clone(&context),
+                        crate::live_polish::LivePolishTuning::default(),
+                    ))
+                })
+            } else {
+                None
+            };
+            let transcript_partials: Arc<dyn TextStreamSink> = if buffer_before_stop {
                 Arc::new(DiscardTextStream)
             } else {
                 Arc::new(TranscriptProgressForwarder {
                     session_id,
                     progress: Arc::clone(&progress),
+                    live_polish: live_polish.clone(),
                 })
             };
             let recording_progress: Arc<dyn RecordingProgressSink> =
@@ -349,6 +388,17 @@ impl DictationEngine for PipelineDictationEngine {
                 transcript_partials,
                 Arc::clone(&recording_progress),
             ));
+            if speculative_batch {
+                if let Some(spawner) = async_startup_spawner.as_ref() {
+                    let preview_sink: Arc<dyn TextStreamSink> =
+                        Arc::new(TranscriptProgressForwarder {
+                            session_id,
+                            progress: Arc::clone(&progress),
+                            live_polish: live_polish.clone(),
+                        });
+                    buffered.enable_speculative_asr(Arc::clone(spawner), preview_sink);
+                }
+            }
             let registered = {
                 let mut resources = session
                     .resources
@@ -361,6 +411,7 @@ impl DictationEngine for PipelineDictationEngine {
                     resources.transcription = Some(transcription);
                     resources.buffered = Some(Arc::clone(&buffered));
                     resources.prepared = Some(buffered.prepared());
+                    resources.live_polish = live_polish;
                     true
                 }
             };
@@ -474,7 +525,7 @@ impl DictationEngine for PipelineDictationEngine {
                 let _ = stopping.await;
             }
             if let Some(spawner) = async_startup_spawner {
-                if !stable {
+                if !buffer_before_stop {
                     let attaching = buffered.attach();
                     let session = Arc::clone(&session);
                     spawner.spawn(Box::pin(async move {
@@ -848,7 +899,7 @@ impl DictationEngine for PipelineDictationEngine {
                 == crate::dictation_context::DictationOutputTarget::QuickNote;
             let capture_generation = session.context().recording.capture_generation;
 
-            let (recording, transcription, buffered) = {
+            let (recording, transcription, buffered, live_polish) = {
                 let mut resources = session
                     .resources
                     .lock()
@@ -857,8 +908,12 @@ impl DictationEngine for PipelineDictationEngine {
                     resources.recording.take(),
                     resources.transcription.clone(),
                     resources.buffered.take(),
+                    resources.live_polish.take(),
                 )
             };
+            if let Some(live_polish) = live_polish {
+                live_polish.cancel();
+            }
             let mut first_error = None;
             if let Some(generation) = capture_generation {
                 retain_first_error(
@@ -935,7 +990,7 @@ impl PipelineDictationEngine {
             }
             let mut context = session.context();
 
-            let (recording, transcription, prepared, buffered) = {
+            let (recording, transcription, prepared, buffered, live_polish) = {
                 let mut resources = session
                     .resources
                     .lock()
@@ -945,8 +1000,18 @@ impl PipelineDictationEngine {
                     resources.transcription.clone(),
                     resources.prepared.clone(),
                     resources.buffered.clone(),
+                    resources.live_polish.clone(),
                 )
             };
+            struct LivePolishCancelOnDrop(Option<Arc<crate::live_polish::LivePolishCoordinator>>);
+            impl Drop for LivePolishCancelOnDrop {
+                fn drop(&mut self) {
+                    if let Some(lp) = self.0.take() {
+                        lp.cancel();
+                    }
+                }
+            }
+            let _live_polish_guard = LivePolishCancelOnDrop(live_polish.clone());
             let recording = recording.ok_or_else(|| {
                 BackendError::new(
                     BackendErrorCode::InvalidState,
@@ -1324,6 +1389,25 @@ impl PipelineDictationEngine {
             if let Some(commands) = context.voice_activation.as_ref() {
                 transcript.text = commands.clean(&transcript.text);
             }
+            let audio_is_silent = buffered
+                .as_ref()
+                .is_some_and(|buffer| buffer.is_silent_real_audio());
+            if !context.polish.hotwords.is_empty() && !transcript.text.trim().is_empty() {
+                let (cleaned, dropped) = crate::asr_echo::strip_hotword_echo(
+                    &transcript.text,
+                    &context.polish.hotwords,
+                    audio_is_silent,
+                );
+                if dropped > 0 {
+                    log::info!(
+                        "[asr-echo] session_id={} dropped={} audio_is_silent={}",
+                        session_id,
+                        dropped,
+                        audio_is_silent
+                    );
+                    transcript.text = cleaned;
+                }
+            }
             let original_asr_text = transcript.text.clone();
             transcript.text = crate::correction::apply_correction_rules(
                 &transcript.text,
@@ -1589,10 +1673,53 @@ impl PipelineDictationEngine {
                     updated.polish.has_materials = true;
                     polish_context = Arc::new(updated);
                 }
+                let live_resolution = if materials.is_empty()
+                    && !long_recording
+                    && strategy_overrides.is_none()
+                    && context.deferred_llm_error.is_none()
+                {
+                    if let Some(lp) = live_polish.as_ref() {
+                        lp.resolve_at_stop(&materials.model_input, &polish_context)
+                            .await
+                    } else {
+                        crate::live_polish::LivePolishResolution::FullPolish
+                    }
+                } else {
+                    if let Some(lp) = live_polish.as_ref() {
+                        lp.cancel();
+                    }
+                    crate::live_polish::LivePolishResolution::FullPolish
+                };
+                if matches!(
+                    live_resolution,
+                    crate::live_polish::LivePolishResolution::Cancelled
+                ) || session.cancelled.load(Ordering::Acquire)
+                {
+                    let _ = cancel_polisher_once(&session, &polisher, session_id).await;
+                    remove_session(&sessions, session_id, &session);
+                    return Err(cancelled_error(
+                        "dictation was cancelled while resolving live polish",
+                    )
+                    .into());
+                }
                 let output = if let Some(error) = context.deferred_llm_error.clone() {
                     Err(error)
+                } else if let crate::live_polish::LivePolishResolution::Complete(cached) =
+                    live_resolution
+                {
+                    Ok(cached)
                 } else {
-                    let run = |route: Arc<DictationContext>, partials: Arc<dyn TextStreamSink>| async {
+                    let (kept_prefix, separator, polish_input) = match live_resolution {
+                        crate::live_polish::LivePolishResolution::PolishTail {
+                            kept_prefix,
+                            separator,
+                            tail_input,
+                        } => (Some(kept_prefix), separator, tail_input),
+                        _ => (None, String::new(), materials.model_input.clone()),
+                    };
+                    let run = |route: Arc<DictationContext>,
+                               input: String,
+                               partials: Arc<dyn TextStreamSink>| async {
                         if long_recording {
                             polish_recording_chunks(
                                 Arc::clone(&polisher),
@@ -1603,12 +1730,20 @@ impl PipelineDictationEngine {
                             )
                             .await
                         } else {
-                            polisher
-                                .polish(session_id, route, materials.model_input.clone(), partials)
-                                .await
+                            polisher.polish(session_id, route, input, partials).await
                         }
                     };
-                    let mut result = run(Arc::clone(&polish_context), polish_partials).await;
+                    let partials_for_call = if kept_prefix.is_some() {
+                        Arc::new(DiscardTextStream) as Arc<dyn TextStreamSink>
+                    } else {
+                        polish_partials
+                    };
+                    let mut result = run(
+                        Arc::clone(&polish_context),
+                        polish_input.clone(),
+                        partials_for_call,
+                    )
+                    .await;
                     if use_backups {
                         for backup in &context.failover.llm {
                             if !matches!(&result, Err(error) if error.code == BackendErrorCode::Provider)
@@ -1620,10 +1755,24 @@ impl PipelineDictationEngine {
                             let mut alternate = (*polish_context).clone();
                             alternate.llm = backup.clone();
                             alternate.discard_invalid_document_context();
-                            result = run(Arc::new(alternate), Arc::new(DiscardTextStream)).await;
+                            result = run(
+                                Arc::new(alternate),
+                                polish_input.clone(),
+                                Arc::new(DiscardTextStream),
+                            )
+                            .await;
                         }
                     }
-                    result
+                    result.map(|mut out| {
+                        if let Some(prefix) = kept_prefix {
+                            out.text = crate::live_polish::join_with_separator(
+                                &prefix,
+                                &separator,
+                                &out.text,
+                            );
+                        }
+                        out
+                    })
                 };
                 let result = match output {
                     Ok(text) => (text, false, true),
@@ -1658,6 +1807,9 @@ impl PipelineDictationEngine {
                 session.polishing.store(false, Ordering::Release);
                 (result.0, result.1, polish_ms, result.2)
             } else {
+                if let Some(lp) = live_polish.as_ref() {
+                    lp.cancel();
+                }
                 (
                     crate::ports::PolishOutput::text(materials.raw_fallback_text()),
                     false,
@@ -2352,6 +2504,7 @@ async fn retry_transcription_segment(
             Arc::new(TranscriptProgressForwarder {
                 session_id,
                 progress: Arc::clone(&progress),
+                live_polish: None,
             })
         } else {
             Arc::new(DiscardTextStream)
@@ -2590,6 +2743,9 @@ struct BufferedTranscriptionInner {
     limit_notified: AtomicBool,
     has_nonzero_pcm: AtomicBool,
     received_pcm_bytes: AtomicU64,
+    speech_tracker: Mutex<crate::asr_echo::AudioSpeechTracker>,
+    speculative: Mutex<Option<Arc<crate::speculative_asr::SpeculativeAsrCoordinator>>>,
+    speculative_adopted: AtomicBool,
     limit_threshold_bytes: usize,
     spill_threshold_bytes: usize,
     spill_archive: Mutex<Option<Arc<dyn RecordingArchive>>>,
@@ -2664,12 +2820,33 @@ impl BufferedTranscriptionSession {
                 limit_notified: AtomicBool::new(false),
                 has_nonzero_pcm: AtomicBool::new(false),
                 received_pcm_bytes: AtomicU64::new(0),
+                speech_tracker: Mutex::new(crate::asr_echo::AudioSpeechTracker::default()),
+                speculative: Mutex::new(None),
+                speculative_adopted: AtomicBool::new(false),
                 limit_threshold_bytes,
                 spill_threshold_bytes,
                 spill_archive: Mutex::new(None),
                 state: Mutex::new(BufferedTranscriptionState::Buffering(Vec::new())),
             }),
         }
+    }
+
+    fn enable_speculative_asr(
+        &self,
+        spawner: Arc<dyn crate::TaskSpawner>,
+        partials: Arc<dyn TextStreamSink>,
+    ) {
+        let coordinator = Arc::new(crate::speculative_asr::SpeculativeAsrCoordinator::new(
+            Arc::clone(&self.inner.prepared),
+            partials,
+            spawner,
+            crate::speculative_asr::SpeculativeAsrTuning::default(),
+        ));
+        *self
+            .inner
+            .speculative
+            .lock()
+            .expect("speculative asr lock poisoned") = Some(coordinator);
     }
 
     fn enable_archive_spill(&self, archive: Arc<dyn RecordingArchive>) {
@@ -2681,14 +2858,30 @@ impl BufferedTranscriptionSession {
             .spill_archive
             .lock()
             .expect("spill archive lock poisoned") = Some(Arc::clone(&archive));
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .expect("buffered transcription lock poisoned");
-        if let BufferedTranscriptionState::Buffering(buffer) = &*state {
-            if buffer.len() >= self.inner.spill_threshold_bytes {
-                *state = BufferedTranscriptionState::SpilledToArchive { archive };
+        let mut spilled_now = false;
+        {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .expect("buffered transcription lock poisoned");
+            if let BufferedTranscriptionState::Buffering(buffer) = &*state {
+                if buffer.len() >= self.inner.spill_threshold_bytes {
+                    *state = BufferedTranscriptionState::SpilledToArchive { archive };
+                    spilled_now = true;
+                }
+            }
+        }
+        if spilled_now {
+            if let Some(spec) = self
+                .inner
+                .speculative
+                .lock()
+                .expect("speculative asr lock poisoned")
+                .as_ref()
+                .cloned()
+            {
+                spec.cancel();
             }
         }
     }
@@ -3038,7 +3231,10 @@ impl AudioConsumer for BufferedTranscriptionSession {
         {
             self.inner.has_nonzero_pcm.store(true, Ordering::Release);
         }
-        let (downstream, buffer_limit_reached) = {
+        if let Ok(mut tracker) = self.inner.speech_tracker.lock() {
+            tracker.push(pcm);
+        }
+        let (downstream, buffer_limit_reached, spec_exec, cancel_spec_on_spill) = {
             let mut state = self
                 .inner
                 .state
@@ -3061,22 +3257,61 @@ impl AudioConsumer for BufferedTranscriptionSession {
                     };
                     if let Some(archive) = spilled {
                         *state = BufferedTranscriptionState::SpilledToArchive { archive };
-                        (None, false)
+                        let spec = self
+                            .inner
+                            .speculative
+                            .lock()
+                            .expect("speculative asr lock poisoned")
+                            .clone();
+                        (None, false, None, spec)
                     } else {
-                        (None, buffer.len() >= self.inner.limit_threshold_bytes)
+                        let spec_exec = self
+                            .inner
+                            .speculative
+                            .lock()
+                            .expect("speculative asr lock poisoned")
+                            .clone()
+                            .and_then(|spec| {
+                                let actions = self
+                                    .inner
+                                    .speech_tracker
+                                    .lock()
+                                    .ok()
+                                    .map(|tracker| spec.plan_on_pcm_buffered(buffer, &tracker))?;
+                                (!actions.is_empty()).then_some((spec, actions))
+                            });
+                        (
+                            None,
+                            buffer.len() >= self.inner.limit_threshold_bytes,
+                            spec_exec,
+                            None,
+                        )
                     }
                 }
                 BufferedTranscriptionState::Attaching { pcm: buffer, .. } => {
                     buffer.extend_from_slice(pcm);
-                    (None, buffer.len() >= self.inner.limit_threshold_bytes)
+                    (
+                        None,
+                        buffer.len() >= self.inner.limit_threshold_bytes,
+                        None,
+                        None,
+                    )
                 }
-                BufferedTranscriptionState::SpilledToArchive { .. } => (None, false),
-                BufferedTranscriptionState::Direct(session) => (Some(Arc::clone(session)), false),
+                BufferedTranscriptionState::SpilledToArchive { .. } => (None, false, None, None),
+                BufferedTranscriptionState::Direct(session) => {
+                    (Some(Arc::clone(session)), false, None, None)
+                }
                 BufferedTranscriptionState::Failed(_) | BufferedTranscriptionState::Cancelled => {
-                    (None, false)
+                    (None, false, None, None)
                 }
             }
         };
+        if let Some(spec) = cancel_spec_on_spill {
+            spec.cancel();
+        }
+        if let Some((spec, actions)) = spec_exec {
+            spec.execute_actions(actions);
+        }
         if let Some(downstream) = downstream {
             downstream.consume_pcm_chunk(pcm);
         }
@@ -3103,20 +3338,43 @@ impl AudioConsumer for BufferedTranscriptionSession {
 
 impl TranscriptionSession for BufferedTranscriptionSession {
     fn asr_call_label(&self) -> Option<crate::auxiliary::AsrCallLabel> {
-        self.downstream()
-            .and_then(|session| session.asr_call_label())
+        if self.inner.speculative_adopted.load(Ordering::Acquire) {
+            self.inner
+                .speculative
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().and_then(|spec| spec.last_label()))
+        } else {
+            self.downstream().and_then(|session| session.asr_call_label())
+        }
     }
 
     fn transcript_metadata(&self) -> crate::ports::TranscriptMetadata {
-        self.downstream()
-            .map_or_else(crate::ports::TranscriptMetadata::default, |session| {
-                session.transcript_metadata()
-            })
+        if self.inner.speculative_adopted.load(Ordering::Acquire) {
+            self.inner
+                .speculative
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|spec| spec.last_metadata()))
+                .unwrap_or_default()
+        } else {
+            self.downstream()
+                .map_or_else(Default::default, |session| session.transcript_metadata())
+        }
     }
 
     fn take_progress_notifications(&self) -> Vec<crate::types::NotificationPayload> {
-        self.downstream()
-            .map_or_else(Vec::new, |session| session.take_progress_notifications())
+        if self.inner.speculative_adopted.load(Ordering::Acquire) {
+            self.inner
+                .speculative
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|spec| spec.take_notifications()))
+                .unwrap_or_default()
+        } else {
+            self.downstream()
+                .map_or_else(Vec::new, |session| session.take_progress_notifications())
+        }
     }
 
     fn finish(&self) -> BoxFuture<'static, Result<crate::ports::TranscriptOutput, BackendError>> {
@@ -3142,9 +3400,46 @@ impl TranscriptionSession for BufferedTranscriptionSession {
                 ))
             });
         }
-        let attaching = self.attach();
+        let speculative_attempt = {
+            let spec = self
+                .inner
+                .speculative
+                .lock()
+                .expect("speculative asr lock poisoned")
+                .clone();
+            spec.filter(|spec| spec.has_reusable_work())
+                .and_then(|spec| {
+                    let state = self
+                        .inner
+                        .state
+                        .lock()
+                        .expect("buffered transcription lock poisoned");
+                    match &*state {
+                        BufferedTranscriptionState::Buffering(pcm) => Some((spec, pcm.clone())),
+                        _ => None,
+                    }
+                })
+        };
+        let fallback = Self {
+            inner: Arc::clone(&self.inner),
+        };
         Box::pin(async move {
-            let downstream = attaching.await?;
+            if let Some((spec, pcm)) = speculative_attempt {
+                match spec.try_finish(&pcm).await {
+                    Ok(Some(output)) => {
+                        fallback
+                            .inner
+                            .speculative_adopted
+                            .store(true, Ordering::Release);
+                        return Ok(output);
+                    }
+                    Err(error) if error.code == BackendErrorCode::Cancelled => {
+                        return Err(error);
+                    }
+                    Ok(None) | Err(_) => {}
+                }
+            }
+            let downstream = fallback.attach().await?;
             downstream.finish().await
         })
     }
@@ -3168,12 +3463,28 @@ impl BufferedTranscriptionSession {
         self.inner.received_pcm_bytes.load(Ordering::Acquire)
     }
 
+    fn is_silent_real_audio(&self) -> bool {
+        self.inner
+            .speech_tracker
+            .lock()
+            .is_ok_and(|tracker| tracker.is_silent_real_audio())
+    }
+
     fn take_cancel_state(
         &self,
     ) -> (
         Option<Arc<dyn TranscriptionSession>>,
         Option<Arc<tokio::sync::Notify>>,
     ) {
+        let spec = self
+            .inner
+            .speculative
+            .lock()
+            .expect("speculative asr lock poisoned")
+            .clone();
+        if let Some(spec) = spec {
+            spec.cancel();
+        }
         let mut state = self
             .inner
             .state
@@ -3255,6 +3566,7 @@ impl RecordingProgressSink for RecordingProgressForwarder {
 struct TranscriptProgressForwarder {
     session_id: SessionId,
     progress: Arc<dyn EngineProgressSink>,
+    live_polish: Option<Arc<crate::live_polish::LivePolishCoordinator>>,
 }
 
 impl TextStreamSink for TranscriptProgressForwarder {
@@ -3265,6 +3577,11 @@ impl TextStreamSink for TranscriptProgressForwarder {
             chunk.offset,
             chunk.text.chars().count(),
         );
+        if chunk.offset == 0 {
+            if let Some(lp) = self.live_polish.as_ref() {
+                lp.on_partial_transcript(&chunk.text);
+            }
+        }
         self.progress.publish(
             self.session_id,
             EngineProgress::TranscriptDelta(TranscriptDelta {

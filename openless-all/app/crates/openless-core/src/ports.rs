@@ -156,6 +156,14 @@ pub trait HostContextAdapter: Send + Sync {
     ) -> BoxFuture<'static, Option<crate::host_document::CursorContext>> {
         Box::pin(async { None })
     }
+    /// Ephemeral foreground-window AX text or bounded PNG screenshot fallback.
+    fn capture_window_with_mode(
+        &self,
+        _mode: crate::host_document::WindowCaptureMode,
+        _screenshot_threshold: u32,
+    ) -> BoxFuture<'static, Option<crate::host_document::WindowCapture>> {
+        Box::pin(async { None })
+    }
     /// Local destination evidence from capture time. This is deliberately kept
     /// separate from HostContextCapture, whose text may be sent to a model.
     fn target_identity(&self) -> Option<crate::host_document::target::HostTargetIdentity> {

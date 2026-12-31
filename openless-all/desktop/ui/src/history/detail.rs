@@ -32,6 +32,7 @@ impl Render for HistoryDocumentView {
             )
         };
         let s = ws.read(cx);
+        let window_ctx = s.loaded_window_context(&r.id);
         let style = s.history_style(&r);
         let summary = if matches!(
             r.source,
@@ -43,11 +44,28 @@ impl Render for HistoryDocumentView {
         } else {
             format!("{} · {style}", s.t("history.stepPolish")).into()
         };
-        let mut tabs = Vec::with_capacity(4);
+        let mut tabs = Vec::with_capacity(5);
         let latest = s.history.polish.as_ref().and_then(|v| v.results.first());
         tabs.push((Tab::Result, summary));
         if !r.raw_transcript.is_empty() {
             tabs.push((Tab::Original, s.t("history.rawLabel")))
+        }
+        if let Some(ref wctx) = window_ctx {
+            let tab_label = match wctx.kind {
+                HistoryWindowContextKind::AccessibilityText => {
+                    s.t("history.windowContext.tabText")
+                }
+                HistoryWindowContextKind::Screenshot => {
+                    s.t("history.windowContext.tabScreenshot")
+                }
+                HistoryWindowContextKind::NotAttached => {
+                    s.t("history.windowContext.tabNotAttached")
+                }
+                HistoryWindowContextKind::ImageRejected => {
+                    s.t("history.windowContext.tabImageRejected")
+                }
+            };
+            tabs.push((Tab::WindowContext, tab_label));
         }
         if s.history.polish.is_some() {
             tabs.push((
@@ -90,6 +108,11 @@ impl Render for HistoryDocumentView {
                     display_text(&r, lang).into()
                 }
             }
+            Tab::WindowContext => window_ctx
+                .as_ref()
+                .and_then(|wctx| wctx.text.as_ref())
+                .map(|t| SharedString::from(t.visible_text.clone()))
+                .unwrap_or_default(),
             Tab::Polish => latest.map(|v| v.text.clone()).unwrap_or_default(),
             Tab::Recognition => recognition
                 .as_ref()
@@ -191,6 +214,17 @@ impl Render for HistoryDocumentView {
             } else {
                 None
             };
+        let winctx_text_html: Option<(Div, SharedString)> = if tab == Tab::WindowContext {
+            s.prepare_window_context_text(&r.id, window_ctx.as_ref())
+        } else {
+            None
+        };
+        let winctx_other_el: Option<AnyElement> =
+            if tab == Tab::WindowContext && winctx_text_html.is_none() {
+                Some(s.render_window_context_non_text(&ws, window_ctx.as_ref()))
+            } else {
+                None
+            };
         let document_surface = s.history.document.clone();
         let mut body = col()
             .id("detail-content")
@@ -201,7 +235,18 @@ impl Render for HistoryDocumentView {
             .line_height(dp(22.5))
             .gap(dp(16.))
             .p(dp(16.));
-        if let Some(el) = empty_or_error_el {
+        if let Some((container, escaped)) = winctx_text_html {
+            let key = SharedString::from(format!("winctx-text-{}", r.id));
+            body = body.child(
+                container.child(
+                    div()
+                        .font_family(p.fonts.body)
+                        .child(TextView::html(key, escaped, w, cx).selectable(true)),
+                ),
+            );
+        } else if let Some(el) = winctx_other_el {
+            body = body.child(el);
+        } else if let Some(el) = empty_or_error_el {
             body = body.child(el);
         } else {
             let key = SharedString::from(format!("entry-{}-{}", r.id, tab as usize));
@@ -279,6 +324,211 @@ enum Action {
 }
 
 impl Workspace {
+    pub(super) fn loaded_window_context(&self, id: &str) -> Option<LoadedWindowContext> {
+        let mut slot = self.history.window_context_cache.borrow_mut();
+        if let Some((ref cached_id, ref loaded)) = *slot
+            && cached_id == id
+        {
+            return loaded.clone();
+        }
+        let loaded = self
+            .desktop
+            .core
+            .read_history_window_context(id)
+            .ok()
+            .flatten()
+            .map(|ctx| {
+                let kind = ctx.kind();
+                let file_path = self.desktop.core.history_window_context_file_path(id);
+                match ctx {
+                    HistoryWindowContext::AccessibilityText(text) => LoadedWindowContext {
+                        kind,
+                        text: Some(text),
+                        image: None,
+                        file_path,
+                    },
+                    HistoryWindowContext::Screenshot(screenshot) => {
+                        let bytes = screenshot.png().to_vec();
+                        let size = bytes.len();
+                        let image = Arc::new(gpui::Image::from_bytes(
+                            gpui::ImageFormat::Png,
+                            bytes,
+                        ));
+                        LoadedWindowContext {
+                            kind,
+                            text: None,
+                            image: Some((image, size)),
+                            file_path,
+                        }
+                    }
+                    HistoryWindowContext::NotAttached | HistoryWindowContext::ImageRejected => {
+                        LoadedWindowContext {
+                            kind,
+                            text: None,
+                            image: None,
+                            file_path,
+                        }
+                    }
+                }
+            });
+        *slot = Some((id.to_owned(), loaded.clone()));
+        loaded
+    }
+
+    pub(super) fn prepare_window_context_text(
+        &self,
+        record_id: &str,
+        ctx: Option<&LoadedWindowContext>,
+    ) -> Option<(Div, SharedString)> {
+        let p = self.p;
+        let ctx = ctx?;
+        if ctx.kind != HistoryWindowContextKind::AccessibilityText {
+            return None;
+        }
+        let text = ctx.text.as_ref()?;
+        let char_count = text.visible_text.chars().count();
+        let meta_title = text.title.clone().unwrap_or_default();
+        let meta_domain = text.domain.clone().unwrap_or_default();
+        let escaped: SharedString = {
+            let mut slot = self.history.window_context_html.borrow_mut();
+            if let Some((ref id, ref html)) = *slot
+                && id == record_id
+            {
+                html.clone()
+            } else {
+                let html: SharedString = text
+                    .visible_text
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('\n', "<br>")
+                    .into();
+                *slot = Some((record_id.to_owned(), html.clone()));
+                html
+            }
+        };
+        let mut header = row()
+            .flex_wrap()
+            .gap(dp(8.))
+            .items_center()
+            .child(p.badge(self.t("history.windowContext.badgeText")))
+            .child(p.numeric(
+                self.lang.fmt(
+                    "history.windowContext.charCount",
+                    &[("count", self.lang.number(char_count as u64))],
+                ),
+                12.,
+                p.muted,
+            ));
+        if !meta_domain.is_empty() {
+            header = header.child(p.badge(SharedString::from(meta_domain)));
+        }
+        let mut container = col().gap(dp(12.)).child(header);
+        if !meta_title.is_empty() {
+            container = container.child(
+                div()
+                    .px(dp(10.))
+                    .py(dp(6.))
+                    .rounded(radius::sm())
+                    .bg(p.surface)
+                    .text_size(dp(12.))
+                    .text_color(p.secondary)
+                    .child(SharedString::from(meta_title)),
+            );
+        }
+        Some((container, escaped))
+    }
+
+    pub(super) fn render_window_context_non_text(
+        &self,
+        ws: &Entity<Workspace>,
+        ctx: Option<&LoadedWindowContext>,
+    ) -> AnyElement {
+        let p = self.p;
+        let Some(ctx) = ctx else {
+            return self
+                .empty_state(
+                    "history-winctx-missing",
+                    EmptySize::Card,
+                    EmptyKind::FirstUse,
+                    self.t("history.windowContext.notAttachedTitle"),
+                )
+                .icon("doc")
+                .into_any_element();
+        };
+
+        match ctx.kind {
+            HistoryWindowContextKind::AccessibilityText => div().into_any_element(),
+            HistoryWindowContextKind::Screenshot => {
+                let mut header = row()
+                    .flex_wrap()
+                    .gap(dp(8.))
+                    .items_center()
+                    .child(p.badge(self.t("history.windowContext.badgeScreenshot")));
+                if let Some((_, size)) = ctx.image.as_ref() {
+                    let kb = (*size as u64).div_ceil(1024);
+                    header = header.child(p.numeric(
+                        SharedString::from(format!("{kb} KB")),
+                        12.,
+                        p.muted,
+                    ));
+                }
+                if let Some(path) = ctx.file_path.clone() {
+                    header = header.child(
+                        p.button(
+                            "open-winctx-screenshot",
+                            self.t("history.windowContext.openImage"),
+                        )
+                        .on_press(Self::ws_click(ws, move |_, _, cx| {
+                            cx.open_with_system(&path)
+                        })),
+                    );
+                }
+                let mut container = col().gap(dp(12.)).child(header);
+                if let Some((image, _)) = ctx.image.as_ref() {
+                    container = container.child(
+                        div()
+                            .w_full()
+                            .rounded(radius::md())
+                            .border_1()
+                            .border_color(p.line)
+                            .bg(p.surface)
+                            .overflow_hidden()
+                            .p(dp(8.))
+                            .child(
+                                img(image.clone())
+                                    .w_full()
+                                    .max_h(dp(420.))
+                                    .object_fit(ObjectFit::Contain)
+                                    .rounded(radius::sm()),
+                            ),
+                    );
+                }
+                container.into_any_element()
+            }
+            HistoryWindowContextKind::NotAttached => self
+                .empty_state(
+                    "history-winctx-none",
+                    EmptySize::Card,
+                    EmptyKind::FirstUse,
+                    self.t("history.windowContext.notAttachedTitle"),
+                )
+                .description(self.t("history.windowContext.notAttachedDesc"))
+                .icon("eye-off")
+                .into_any_element(),
+            HistoryWindowContextKind::ImageRejected => self
+                .empty_state(
+                    "history-winctx-rejected",
+                    EmptySize::Card,
+                    EmptyKind::Failed,
+                    self.t("history.windowContext.imageRejectedTitle"),
+                )
+                .description(self.t("history.windowContext.imageRejectedDesc"))
+                .icon("circle-alert")
+                .into_any_element(),
+        }
+    }
+
     fn recording_menu(&self, r: &DictationSession, audio: bool, cx: &Context<Self>) -> AnyElement {
         let id = r.id.clone();
         let notes = self.page == Page::QuickNote;
@@ -465,6 +715,9 @@ impl Workspace {
         r.references.len().hash(&mut h);
         r.error_code.hash(&mut h);
         r.style_pack_id.hash(&mut h);
+        self.loaded_window_context(&r.id)
+            .map(|c| c.kind)
+            .hash(&mut h);
         tab.hash(&mut h);
         has_audio.hash(&mut h);
         self.history.polish.is_some().hash(&mut h);
@@ -550,9 +803,11 @@ impl Workspace {
             .child(self.recording_menu(&r, has_audio, cx));
         let asr = self.pipeline_step(true, &r.asr_provider, &r.asr_model, r.asr_ms);
         let polish = self.pipeline_step(false, &r.llm_provider, &r.llm_model, r.polish_ms);
+        let window_ctx = self.loaded_window_context(&r.id);
         let tab = match self.history.tab {
             Tab::Polish if self.history.polish.is_some() => Tab::Polish,
             Tab::Original if !r.raw_transcript.is_empty() => Tab::Original,
+            Tab::WindowContext if window_ctx.is_some() => Tab::WindowContext,
             Tab::Recognition
                 if self.history.recognition.is_some()
                     || self.history.pending == Some(Pending::Recognition) =>
@@ -572,11 +827,28 @@ impl Workspace {
             } else {
                 format!("{} · {style}", self.t("history.stepPolish")).into()
             };
-            let mut tabs = Vec::with_capacity(4);
+            let mut tabs = Vec::with_capacity(5);
             let latest = self.history.polish.as_ref().and_then(|v| v.results.first());
             tabs.push((Tab::Result, summary));
             if !r.raw_transcript.is_empty() {
                 tabs.push((Tab::Original, self.t("history.rawLabel")))
+            }
+            if let Some(ref wctx) = window_ctx {
+                let tab_label = match wctx.kind {
+                    HistoryWindowContextKind::AccessibilityText => {
+                        self.t("history.windowContext.tabText")
+                    }
+                    HistoryWindowContextKind::Screenshot => {
+                        self.t("history.windowContext.tabScreenshot")
+                    }
+                    HistoryWindowContextKind::NotAttached => {
+                        self.t("history.windowContext.tabNotAttached")
+                    }
+                    HistoryWindowContextKind::ImageRejected => {
+                        self.t("history.windowContext.tabImageRejected")
+                    }
+                };
+                tabs.push((Tab::WindowContext, tab_label));
             }
             if self.history.polish.is_some() {
                 tabs.push((

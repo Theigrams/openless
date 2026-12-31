@@ -888,6 +888,15 @@ pub struct UserPreferences {
     /// hard-blocked regardless of this switch.
     #[serde(default = "default_true")]
     pub cursor_context_enabled: bool,
+    /// Ephemeral foreground-window AX text or bounded PNG screenshot fallback (macOS).
+    #[serde(default)]
+    pub window_context_enabled: bool,
+    #[serde(default, alias = "windowContextCaptureMode")]
+    pub window_context_mode: crate::host_document::WindowCaptureMode,
+    #[serde(default = "default_window_context_text_limit")]
+    pub window_context_text_limit: u32,
+    #[serde(default = "default_window_context_screenshot_threshold")]
+    pub window_context_screenshot_threshold: u32,
     /// Observe corrections locally after insertion; independent of LLM context.
     #[serde(default = "default_true")]
     pub vocabulary_learning_enabled: bool,
@@ -1036,6 +1045,14 @@ pub(crate) fn default_polish_context_window_minutes() -> u32 {
 
 pub(crate) fn default_polish_skip_max_chars() -> u32 {
     0
+}
+
+pub(crate) fn default_window_context_text_limit() -> u32 {
+    crate::host_document::DEFAULT_WINDOW_CONTEXT_TEXT_LIMIT
+}
+
+pub(crate) fn default_window_context_screenshot_threshold() -> u32 {
+    crate::host_document::DEFAULT_WINDOW_SCREENSHOT_THRESHOLD
 }
 
 pub(crate) fn default_local_asr_mirror() -> String {
@@ -1267,6 +1284,10 @@ impl UserPreferences {
             windows_composition_input: false,
             macos_composition_input: false,
             cursor_context_enabled: true,
+            window_context_enabled: false,
+            window_context_mode: crate::host_document::WindowCaptureMode::default(),
+            window_context_text_limit: default_window_context_text_limit(),
+            window_context_screenshot_threshold: default_window_context_screenshot_threshold(),
             vocabulary_learning_enabled: true,
             expression_learning_enabled: true,
             vocabulary_learning_settings: VocabularyLearningSettings::default(),

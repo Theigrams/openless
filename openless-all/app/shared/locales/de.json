@@ -1116,7 +1116,21 @@
     "confirmClearLocal": "Permanently clear history on this device? OpenLess also attempts to remove the associated recordings. Quick Notes and cumulative activity are kept. If encrypted sync is enabled, deletion of synced text can reach other devices.",
     "confirmDeleteLocal": "Permanently delete this entry? OpenLess also attempts to remove any associated recording from this device. If encrypted sync is enabled, deletion of synced text can reach other devices.",
     "cleared": "History cleared",
-    "deleted": "Entry deleted"
+    "deleted": "Entry deleted",
+    "windowContext": {
+      "tabText": "Window Context · Text",
+      "tabScreenshot": "Window Context · Image",
+      "tabNotAttached": "Window Context · None",
+      "tabImageRejected": "Window Context · Rejected",
+      "badgeText": "Accessibility text",
+      "badgeScreenshot": "Window screenshot",
+      "charCount": "{count} chars",
+      "openImage": "Open in Preview",
+      "notAttachedTitle": "No window context attached",
+      "notAttachedDesc": "Window context was enabled for this dictation, but no text or screenshot was attached (e.g. protected app, Raw mode, or empty capture).",
+      "imageRejectedTitle": "Window screenshot rejected",
+      "imageRejectedDesc": "The polishing model rejected or does not support the attached window screenshot."
+    }
   },
   "vocabLearning": {
     "open": "Wort merken",
@@ -2620,6 +2634,19 @@
         },
         "manualDownload": "Manuell herunterladen"
       }
+    },
+    "windowContext": {
+      "enabledLabel": "Foreground window context (macOS)",
+      "enabledDesc": "Capture visible foreground window text via Accessibility or a bounded screenshot fallback as ephemeral polish context.",
+      "modeLabel": "Window capture mode",
+      "modeDesc": "Choose whether to capture Accessibility text, fall back to a screenshot when text is sparse, or always attach a screenshot.",
+      "modeText": "Text only",
+      "modeFallback": "Text + screenshot fallback",
+      "modeScreenshot": "Screenshot only",
+      "textLimitLabel": "Window text limit",
+      "textLimitDesc": "Maximum characters of foreground window text attached to the prompt (1–10000).",
+      "screenshotThresholdLabel": "Screenshot fallback threshold",
+      "screenshotThresholdDesc": "Minimum non-whitespace characters required before skipping screenshot fallback (1–3500)."
     }
   },
   "startup": {

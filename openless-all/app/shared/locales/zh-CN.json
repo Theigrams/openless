@@ -1116,7 +1116,21 @@
     "confirmClearLocal": "永久清空本机历史记录？OpenLess 也会尝试删除相关录音。速记与累计活动数据会保留。如果已开启加密同步，已同步的文本记录也可能从其他设备删除。",
     "confirmDeleteLocal": "永久删除这条记录？OpenLess 也会尝试删除本机上的相关录音。如果已开启加密同步，已同步的文本记录也可能从其他设备删除。",
     "cleared": "已清空历史",
-    "deleted": "已删除记录"
+    "deleted": "已删除记录",
+    "windowContext": {
+      "tabText": "窗口上下文 · 文本",
+      "tabScreenshot": "窗口上下文 · 截图",
+      "tabNotAttached": "窗口上下文 · 未附带",
+      "tabImageRejected": "窗口上下文 · 图片被拒",
+      "badgeText": "无障碍采集文本",
+      "badgeScreenshot": "窗口截图",
+      "charCount": "{count} 字",
+      "openImage": "在预览中打开",
+      "notAttachedTitle": "本轮未附带窗口上下文",
+      "notAttachedDesc": "当前会话开启了窗口上下文，但未附带文本或截图（例如处于隐私/终端应用、原文模式或未采集到内容）。",
+      "imageRejectedTitle": "窗口截图被模型拒绝",
+      "imageRejectedDesc": "当前润色模型不支持或拒绝了附带的窗口截图。"
+    }
   },
   "vocabLearning": {
     "open": "记住词汇",
@@ -2620,6 +2634,19 @@
         },
         "manualDownload": "手动下载"
       }
+    },
+    "windowContext": {
+      "enabledLabel": "活跃窗口上下文（macOS）",
+      "enabledDesc": "通过辅助功能采集前台窗口可见文本，或按阈值自动回退窗口截图，作为本轮润色的临时参考上下文。",
+      "modeLabel": "窗口采集方式",
+      "modeDesc": "选择仅采集辅助功能文本、文本不足时自动回退截图，或始终发送窗口截图。",
+      "modeText": "仅文本",
+      "modeFallback": "文本 + 截图回退",
+      "modeScreenshot": "仅截图",
+      "textLimitLabel": "窗口文本字数上限",
+      "textLimitDesc": "注入润色提示词的前台窗口文本最大字符数（1–10000）。",
+      "screenshotThresholdLabel": "截图回退字数阈值",
+      "screenshotThresholdDesc": "采集到的非空白字符数低于此阈值时自动回退为窗口截图（1–3500）。"
     }
   },
   "startup": {

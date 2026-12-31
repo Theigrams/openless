@@ -21,6 +21,9 @@ mod edit_observation;
 pub(crate) use edit_observation::{
     record_key as record_learning_key, spawn as spawn_edit_watcher,
 };
+mod window_context;
+pub(crate) use window_context::read_window_context;
+pub(crate) mod paste_verify;
 
 const FULL_TEXT_MAX_UTF16: usize = 20_000;
 
@@ -80,7 +83,14 @@ enum GatedElement {
     Unavailable(&'static str),
 }
 
-unsafe fn focused_element_passing_the_gate(mut gate: GateInputs) -> GatedElement {
+unsafe fn focused_element_passing_the_gate(gate: GateInputs) -> GatedElement {
+    focused_element_passing_the_gate_with_timeout(gate, AX_MESSAGING_TIMEOUT_SECS)
+}
+
+unsafe fn focused_element_passing_the_gate_with_timeout(
+    mut gate: GateInputs,
+    messaging_timeout: f32,
+) -> GatedElement {
     if let Some(reason) = evaluate_gate(&gate) {
         return GatedElement::Blocked(reason);
     }
@@ -92,14 +102,14 @@ unsafe fn focused_element_passing_the_gate(mut gate: GateInputs) -> GatedElement
     if application.is_null() {
         return GatedElement::Unavailable("application AX element unavailable");
     }
-    AXUIElementSetMessagingTimeout(application, AX_MESSAGING_TIMEOUT_SECS);
+    AXUIElementSetMessagingTimeout(application, messaging_timeout);
     let focused = copy_element_attr(application, b"AXFocusedUIElement\0");
     CFRelease(application as CFTypeRef);
 
     let Some(focused) = focused else {
         return GatedElement::Unavailable("no focused UI element (AX permission or no focus)");
     };
-    AXUIElementSetMessagingTimeout(focused, AX_MESSAGING_TIMEOUT_SECS);
+    AXUIElementSetMessagingTimeout(focused, messaging_timeout);
 
     let mut pid: i32 = 0;
     let owner = (AXUIElementGetPid(focused, &mut pid) == AX_ERROR_SUCCESS && pid > 0)

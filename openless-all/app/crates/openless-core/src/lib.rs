@@ -20,6 +20,9 @@ pub mod ask_attachment;
 pub mod ask_context;
 pub mod ask_search;
 pub mod asr;
+pub(crate) mod asr_echo;
+pub(crate) mod live_polish;
+pub(crate) mod speculative_asr;
 pub mod audio;
 pub mod audio_dsp;
 pub use audio_dsp::{AecMode, AudioDspConfig, AudioDspStage, NoiseReduction};
@@ -312,7 +315,10 @@ pub use events::{
     RemoteInputErrorEvent, RemoteInputRuntimeEvent, SelectionVoiceRecordingLevel,
 };
 pub use external_audio::{AudioRecorderRouter, ExternalAudioRecorder};
-pub use history::{HistoryStore, HISTORY_CAP};
+pub use history::{
+    HistoryStore, HistoryWindowContext, HistoryWindowContextKind, HistoryWindowContextPreview,
+    HISTORY_CAP,
+};
 pub use less_computer::LessComputerService;
 pub use local_asr_catalog::{
     normalize_foundry_language_hint, normalize_sherpa_language_hint, FoundryRuntimeSource,

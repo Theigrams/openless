@@ -969,7 +969,9 @@ async fn build_cloud_transcription_session(
                 provider = provider.with_endpoint_path("/speech_to_text");
             }
             if crate::provider_rules::whisper_uses_hotwords(provider_type) {
-                provider = provider.with_hotwords(context.polish.hotwords.clone());
+                provider = provider.with_hotwords(crate::provider_rules::stepfun_batch_hotwords(
+                    &context.polish.hotwords,
+                ));
             }
             if uses_keywords {
                 provider = provider
@@ -1482,11 +1484,14 @@ async fn run_cloud_polish(
             }
         }
     } else {
+        let screenshot = context.request_window_screenshot();
         match &provider {
             CloudPolisherProvider::OpenAi(
                 provider @ crate::polish::ActiveLLMProvider::Codex(_),
             ) if !context.polish.translation_active => {
-                provider.complete_compiled(system, user, input_chars).await
+                provider
+                    .complete_compiled(system, user, input_chars, screenshot)
+                    .await
             }
             CloudPolisherProvider::OpenAi(provider) => {
                 provider
@@ -1495,17 +1500,18 @@ async fn run_cloud_polish(
                         user,
                         input_chars,
                         false,
+                        screenshot,
                         on_delta,
                         should_cancel,
                     )
                     .await
             }
             CloudPolisherProvider::Gemini(provider) if !context.polish.translation_active => {
-                provider.complete_compiled(system, user).await
+                provider.complete_compiled(system, user, screenshot).await
             }
             CloudPolisherProvider::Gemini(provider) => {
                 provider
-                    .selection_streaming(system, user, on_delta, should_cancel)
+                    .complete_compiled_streaming(system, user, screenshot, on_delta, should_cancel)
                     .await
             }
         }

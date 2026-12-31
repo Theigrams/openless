@@ -325,6 +325,8 @@ pub(crate) struct PreferencesAccess<'a> {
     state: std::sync::MutexGuard<'a, UserPreferences>,
     authority: &'a crate::host_document::permission::DocumentAuthority,
     enabled: bool,
+    window_enabled: bool,
+    window_mode: crate::host_document::WindowCaptureMode,
 }
 impl std::ops::Deref for PreferencesAccess<'_> {
     type Target = UserPreferences;
@@ -339,7 +341,10 @@ impl std::ops::DerefMut for PreferencesAccess<'_> {
 }
 impl Drop for PreferencesAccess<'_> {
     fn drop(&mut self) {
-        if self.enabled != self.state.cursor_context_enabled {
+        if self.enabled != self.state.cursor_context_enabled
+            || self.window_enabled != self.state.window_context_enabled
+            || self.window_mode != self.state.window_context_mode
+        {
             self.authority.invalidate();
         }
     }
@@ -505,14 +510,16 @@ impl PreferencesStore {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let permit = state
-            .cursor_context_enabled
+        let permit = (state.cursor_context_enabled || state.window_context_enabled)
             .then(|| self.document_authority.permit());
         (state.clone(), permit)
     }
 
     fn document_transition(&self, previous: &UserPreferences, next: &UserPreferences) {
-        if previous.cursor_context_enabled != next.cursor_context_enabled {
+        if previous.cursor_context_enabled != next.cursor_context_enabled
+            || previous.window_context_enabled != next.window_context_enabled
+            || previous.window_context_mode != next.window_context_mode
+        {
             self.document_authority.invalidate();
         }
     }
@@ -528,10 +535,14 @@ impl PreferencesStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let enabled = state.cursor_context_enabled;
+        let window_enabled = state.window_context_enabled;
+        let window_mode = state.window_context_mode;
         (
             PreferencesAccess {
                 state,
                 enabled,
+                window_enabled,
+                window_mode,
                 authority: &self.document_authority,
             },
             &self.path,
@@ -1018,6 +1029,66 @@ mod sync_origin_tests {
         assert_eq!(
             store.get().sync_custom_server_origin.as_deref(),
             Some("https://sync.example")
+        );
+        crate::fs_ops::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_window_alias_survives_store_save_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "openless-window-alias-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("preferences.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "windowContextEnabled": true,
+                "windowContextCaptureMode": "screenshot",
+                "windowContextTextLimit": 3500,
+                "windowContextScreenshotThreshold": 300
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let profile = crate::PlatformProfile::portable();
+        let store = PreferencesStore::open(&path, &profile).unwrap();
+        assert!(store.get().window_context_enabled);
+        assert_eq!(
+            store.get().window_context_mode,
+            crate::host_document::WindowCaptureMode::Screenshot
+        );
+
+        // Saving any unrelated preference must drop the legacy alias instead of
+        // merging it alongside canonical `windowContextMode`.
+        store
+            .update(|prefs| prefs.polish_skip_max_chars = 5)
+            .unwrap();
+        let persisted_bytes =
+            crate::store::debug_file_document_bytes(&path, "preferences.json").unwrap();
+        let persisted: serde_json::Value = serde_json::from_slice(&persisted_bytes).unwrap();
+        assert_eq!(persisted["windowContextMode"], serde_json::json!("screenshot"));
+        assert!(
+            persisted.get("windowContextCaptureMode").is_none(),
+            "legacy alias must not be persisted alongside canonical windowContextMode"
+        );
+
+        // Strict decode of the persisted document and reopening the store must succeed cleanly.
+        let reloaded = UserPreferences::decode_with_profile(&persisted_bytes, &profile)
+            .expect("reloaded preferences must decode strictly");
+        assert!(reloaded.window_context_enabled);
+        assert_eq!(
+            reloaded.window_context_mode,
+            crate::host_document::WindowCaptureMode::Screenshot
+        );
+        assert_eq!(reloaded.polish_skip_max_chars, 5);
+        let reopened = PreferencesStore::open(&path, &profile).unwrap();
+        assert!(reopened.get().window_context_enabled);
+        assert_eq!(
+            reopened.get().window_context_mode,
+            crate::host_document::WindowCaptureMode::Screenshot
         );
         crate::fs_ops::remove_dir_all(dir).unwrap();
     }

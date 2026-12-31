@@ -1204,6 +1204,53 @@ pub fn whisper_uses_hotwords(provider_id: &str) -> bool {
     provider_id == "stepfun"
 }
 
+/// True for HTTP batch-upload ASR providers that do not stream partial transcripts
+/// over a realtime socket, making them eligible for pause-final and incremental
+/// piece chunking when the user has not explicitly enabled Stable (record-first) mode.
+pub(crate) fn is_batch_upload_asr(provider_type: &str, model: Option<&str>) -> bool {
+    match provider_type {
+        "whisper"
+        | "groq"
+        | "siliconflow"
+        | "zhipu"
+        | "minimax"
+        | "deepseek"
+        | "openrouter"
+        | "orcarouter"
+        | "zenmux"
+        | OPENAI_COMPATIBLE_ASR_PROVIDER_ID
+        | "xiaomi-mimo-asr"
+        | "elevenlabs"
+        | DASHSCOPE_MULTIMODAL_PROVIDER_ID => true,
+        "stepfun" => !stepfun_model_is_stream(model.unwrap_or_default()),
+        GEMINI_PROVIDER_ID => {
+            let effective = model
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .unwrap_or(crate::asr::gemini::DEFAULT_MODEL);
+            !crate::asr::gemini_live::is_live_model(effective)
+        }
+        _ => false,
+    }
+}
+
+/// StepFun's batch endpoint rejects a hotword list over 100 characters.
+pub(crate) fn stepfun_batch_hotwords(phrases: &[String]) -> Vec<String> {
+    let mut remaining = 100;
+    phrases
+        .iter()
+        .filter_map(|phrase| {
+            let phrase = phrase.trim();
+            let chars = phrase.chars().count();
+            if chars == 0 || chars > remaining {
+                return None;
+            }
+            remaining -= chars;
+            Some(phrase.to_owned())
+        })
+        .collect()
+}
+
 /// OpenAI's current transcription model (`gpt-transcribe`) takes the dictionary as
 /// first-class `keywords[]` instead of a free-form prompt.
 pub fn openai_transcribe_uses_keywords(provider_id: &str, model: &str) -> bool {
@@ -2075,5 +2122,28 @@ mod tests {
                 Duration::from_secs(81)
             );
         }
+    }
+
+    #[test]
+    fn stepfun_and_gemini_live_models_are_not_batch_upload_asr() {
+        assert!(!is_batch_upload_asr("stepfun", Some("stepaudio-2.5-asr-stream")));
+        assert!(is_batch_upload_asr("stepfun", Some("stepaudio-2.5-asr")));
+        assert!(is_batch_upload_asr("stepfun", None));
+
+        assert!(!is_batch_upload_asr(
+            GEMINI_PROVIDER_ID,
+            Some(crate::asr::gemini_live::TRANSCRIBE_LIVE_1_MODEL)
+        ));
+        assert!(!is_batch_upload_asr(
+            GEMINI_PROVIDER_ID,
+            Some(crate::asr::gemini_live::MODEL)
+        ));
+        assert!(is_batch_upload_asr(
+            GEMINI_PROVIDER_ID,
+            Some(crate::asr::gemini::DEFAULT_MODEL)
+        ));
+        assert!(is_batch_upload_asr(GEMINI_PROVIDER_ID, None));
+        assert!(!is_batch_upload_asr("volcengine", None));
+        assert!(!is_batch_upload_asr("bailian", Some("qwen-audio-3.1-asr-flash-message")));
     }
 }

@@ -139,7 +139,70 @@ impl Workspace {
                 0,
                 50,
                 cx,
-            ));
+            ))
+            .when(cfg!(target_os = "macos"), |d| {
+                let mode_str = match v.window_context_mode {
+                    openless_core::host_document::WindowCaptureMode::Text => "text",
+                    openless_core::host_document::WindowCaptureMode::TextWithScreenshotFallback => {
+                        "textWithScreenshotFallback"
+                    }
+                    openless_core::host_document::WindowCaptureMode::Screenshot => "screenshot",
+                };
+                d.child(self.switch_row(
+                    "/windowContextEnabled",
+                    "settings.windowContext.enabledLabel",
+                    "settings.windowContext.enabledDesc",
+                    v.window_context_enabled,
+                    cx,
+                ))
+                .when(v.window_context_enabled, |d| {
+                    d.child(self.option_row(
+                        "/windowContextMode",
+                        "settings.windowContext.modeLabel",
+                        "settings.windowContext.modeDesc",
+                        mode_str,
+                        &[
+                            ("text", "settings.windowContext.modeText"),
+                            (
+                                "textWithScreenshotFallback",
+                                "settings.windowContext.modeFallback",
+                            ),
+                            ("screenshot", "settings.windowContext.modeScreenshot"),
+                        ],
+                        cx,
+                    ))
+                    .when(
+                        v.window_context_mode
+                            != openless_core::host_document::WindowCaptureMode::Screenshot,
+                        |d| {
+                            d.child(self.number_row(
+                                "/windowContextTextLimit",
+                                "settings.windowContext.textLimitLabel",
+                                "settings.windowContext.textLimitDesc",
+                                v.window_context_text_limit,
+                                1,
+                                openless_core::host_document::WINDOW_CONTEXT_PROMPT_CHARS as u32,
+                                cx,
+                            ))
+                        },
+                    )
+                    .when(
+                        v.window_context_mode
+                            == openless_core::host_document::WindowCaptureMode::TextWithScreenshotFallback,
+                        |d| {
+                            d.child(self.number_row(
+                                "/windowContextScreenshotThreshold",
+                                "settings.windowContext.screenshotThresholdLabel",
+                                "settings.windowContext.screenshotThresholdDesc",
+                                v.window_context_screenshot_threshold,
+                                1,
+                                3500,
+                                cx,
+                            ))
+                        },
+                    )
+                })
+            });
         let settings = &v.vocabulary_learning_settings;
         let mut vocabulary = self
             .group_card("settings.vocabularyLearning.title")

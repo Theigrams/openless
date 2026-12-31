@@ -425,3 +425,36 @@ fn stable_ordinary_paste_restores_on_dispatch_without_requiring_a_receipt() {
             Some(if restore { "old clipboard" } else { "完整 result\n尾" }));
     }
 }
+
+#[test]
+fn verified_paste_handles_confirmed_unknown_and_unchanged_outcomes() {
+    use clipboard_delivery::PasteVerification;
+
+    for (outcome, expected_status, expected_clipboard) in [
+        (PasteVerification::Confirmed, InsertStatus::Inserted, "old clipboard"),
+        (PasteVerification::Unknown, InsertStatus::PasteSent, "old clipboard"),
+        (
+            PasteVerification::Unchanged,
+            InsertStatus::CopiedFallback,
+            "dictated text",
+        ),
+    ] {
+        let board = Arc::new(Mutex::new(Board::default()));
+        external_copy(&board, "old clipboard");
+        let mut clipboard = Clipboard::new(&board);
+        let status = clipboard_delivery::insert_with_verification(
+            &mut clipboard,
+            "dictated text",
+            true,
+            None,
+            || true,
+            || outcome,
+        );
+        assert_eq!(status, expected_status, "outcome={outcome:?}");
+        assert_eq!(
+            board.lock().unwrap().text.as_deref(),
+            Some(expected_clipboard),
+            "outcome={outcome:?}"
+        );
+    }
+}
